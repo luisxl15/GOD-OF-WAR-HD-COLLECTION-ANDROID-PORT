@@ -1502,6 +1502,37 @@ static void vk_draw(Context &c, uint32_t prim, uint32_t itype, uint32_t idata, u
     vk_draw_impl(c, prim, itype, idata, icount);
     g_t_draw += now_ns() - t0;
 }
+// Os bindings de textura (set 1) que o SPIR-V de fragmento declara. O jogo deixa texturas antigas presas nas unidades
+// que o programa atual não lê (no navio, uma tela no binding 1 de quase todo desenho, às vezes o próprio alvo do
+// desenho). Preenchidas, a imagem em uso como alvo ficava presa também como textura e o driver da Qualcomm (imagens
+// compactadas em blocos) embaralhava a tela em quadrados. Só entram os bindings que o shader amostra.
+static uint32_t bindings_amostrados(const std::vector<uint32_t> &spv) {
+    static std::mutex m;
+    static std::unordered_map<const uint32_t *, uint32_t> cache;
+    const std::lock_guard<std::mutex> lock(m);
+    if (auto it = cache.find(spv.data()); it != cache.end()) return it->second;
+    std::unordered_map<uint32_t, uint32_t> set_of, binding_of;
+    bool ok = spv.size() > 5 && spv[0] == 0x07230203;
+    for (size_t i = 5; ok && i < spv.size();) {
+        const uint32_t n = spv[i] >> 16, op = spv[i] & 0xffff;
+        if (!n || i + n > spv.size()) { ok = false; break; }
+        if (op == 71 && n >= 4) { // OpDecorate alvo decoração valor
+            if (spv[i + 2] == 34) set_of[spv[i + 1]] = spv[i + 3];       // DescriptorSet
+            else if (spv[i + 2] == 33) binding_of[spv[i + 1]] = spv[i + 3]; // Binding
+        }
+        if (op == 54) break; // OpFunction: as decorações ficam antes
+        i += n;
+    }
+    uint32_t mask = 0;
+    for (const auto &[id, b] : binding_of) {
+        auto st = set_of.find(id);
+        if (st != set_of.end() && st->second == 1 && b < 32) mask |= 1u << b;
+    }
+    if (!ok) mask = 0xffffu; // não deu para ler: todos, como antes
+    cache[spv.data()] = mask;
+    return mask;
+}
+
 static void vk_draw_impl(Context &c, uint32_t prim, uint32_t itype, uint32_t idata, uint32_t icount) {
     std::shared_ptr<VertexProgram> vp;
     std::shared_ptr<FragmentProgram> fp;
@@ -1703,8 +1734,9 @@ static void vk_draw_impl(Context &c, uint32_t prim, uint32_t itype, uint32_t ida
     bool font_draw = false;    // amostra o atlas da fonte: é texto da interface
     int diffuse_idx = -1;      // posição da textura difusa em d.textures (só textura comum, não alvo)
     uint64_t diffuse_key = 0;  // material PBR dela
+    const uint32_t usadas = bindings_amostrados(*fs);
     for (uint32_t i = 0; i < 16; i++) {
-        if (!c.textures[i]) continue;
+        if (!c.textures[i] || !(usadas >> i & 1)) continue; // só os bindings que o shader lê
         std::array<uint32_t, 4> w;
         std::memcpy(w.data(), ptr<uint32_t>(c.textures[i]), 16);
         const gxmtex::Info info = gxmtex::describe(w.data());
@@ -1717,6 +1749,10 @@ static void vk_draw_impl(Context &c, uint32_t prim, uint32_t itype, uint32_t ida
         // mip_filter no bit 9, número de níveis em 17..20, lod bias em 21..26.
         t.mip_filter = (uint8_t)((w[0] >> 9) & 1), t.mip_count = (uint8_t)((w[0] >> 17) & 15);
         t.lod_bias = (uint8_t)((w[0] >> 21) & 63);
+        // Linear com passo (tipo 6, o vídeo Bink): nesses bits da palavra 0 fica o passo da linha, não filtro, mipmaps nem
+        // lod bias. Lidos como se fossem, o vídeo ia com 6 a 11 níveis de mipmap gerados a cada quadro e bias de -3,9.
+        // Textura com passo não tem mipmaps no GXM: um nível, e a minificação segue a magnificação.
+        if (info.type == 6) t.min = t.mag, t.mip_filter = 0, t.mip_count = 0, t.lod_bias = 31, d.video = true;
         t.width = info.width, t.height = info.height;
         if (gvk::is_target(info.data)) {
             t.target_addr = info.data;
@@ -1814,6 +1850,39 @@ static void vk_draw_impl(Context &c, uint32_t prim, uint32_t itype, uint32_t ida
             }
         }
         d.textures.push_back(t);
+    }
+    // Vídeo começando (memória nova do Bink, ainda sem quadro decodificado): os planos de cor zerados viram verde na conta
+    // YUV -> RGB. Com os dois (bindings 1 e 2, U8 com passo) ainda zerados, entram como cor neutra (128): a passagem de
+    // um vídeo para outro fica preta, não verde.
+    if (d.video && d.textures.size() == 3) {
+        const gvk::Texture *cor[2] = {};
+        for (const gvk::Texture &t : d.textures)
+            if (t.binding == 1 || t.binding == 2) cor[t.binding - 1] = &t;
+        auto zerado = [&](const gvk::Texture *t) {
+            if (!t || t->target_addr || !c.textures[t->binding]) return false;
+            const gxmtex::Info inf = gxmtex::describe(ptr<uint32_t>(c.textures[t->binding]));
+            if (inf.type != 6 || inf.base != 0 || !inf.data || !inf.stride || inf.width > 2048 || inf.height > 2048) return false;
+            const uint8_t *p = ptr<uint8_t>(inf.data);
+            const size_t n = (size_t)inf.stride * (inf.height - 1) + inf.width;
+            for (size_t k = 0; k < n; k++)
+                if (p[k]) return false;
+            return true;
+        };
+        if (cor[0] && cor[1] && zerado(cor[0]) && zerado(cor[1])) {
+            static std::mutex m;
+            static std::unordered_map<uint64_t, std::unique_ptr<std::vector<uint8_t>>> neutros; // poucos tamanhos; ficam
+            for (gvk::Texture &t : d.textures) {
+                if (t.binding == 0) continue;
+                const uint64_t k = 0x4e45555452000000ull ^ ((uint64_t)t.width << 16 | t.height);
+                const std::lock_guard<std::mutex> lock(m);
+                auto &v = neutros[k];
+                if (!v) {
+                    v = std::make_unique<std::vector<uint8_t>>((size_t)t.width * t.height * 4, (uint8_t)128);
+                    for (size_t q = 3; q < v->size(); q += 4) (*v)[q] = 255;
+                }
+                t.rgba = v->data(), t.key = k, t.slot = 0;
+            }
+        }
     }
     if (c.vuniform) { // a última projeção de perspectiva, pro jogo projetar coisas na tela (last_projection)
         static const bool tf_diag = getenv("VITART_ENEMYLOG") != nullptr; // só no diagnóstico: custa por desenho

@@ -95,6 +95,7 @@ struct Draw {
     // Donos do que os ponteiros acima apontam fora da memória do jogo (SPIR-V e pixels das texturas): com a gravação
     // num thread próprio (gxm_backend.cpp), o desenho é gravado depois de o HLE seguir adiante
     std::vector<std::shared_ptr<const void>> keep;
+    bool video = false; // amostra textura linear com passo (tipo 6): o vídeo Bink
 
 };
 

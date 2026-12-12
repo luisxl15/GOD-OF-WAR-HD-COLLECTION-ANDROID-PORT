@@ -266,6 +266,43 @@ final class Tr {
         p("Mudar posições", "Move controls", "Cambiar posiciones", "Déplacer les commandes", "Positionen ändern", "Sposta comandi");
         p("Posições originais", "Default positions", "Posiciones originales", "Positions d'origine", "Standardpositionen", "Posizioni originali");
         p("Sair do jogo", "Quit game", "Salir del juego", "Quitter le jeu", "Spiel beenden", "Esci dal gioco");
+        p(", não para ", ", not for ", ", no para ", ", pas pour ", ", nicht für ", ", non per ");
+        p(": a tela usa o driver do aparelho (o Turnip deixa a tela preta nesta GPU)", ": the screen uses the device driver (Turnip gives a black screen on this GPU)", ": la pantalla usa el driver del dispositivo (Turnip deja la pantalla negra en esta GPU)", " : l'écran utilise le pilote de l'appareil (Turnip donne un écran noir sur ce GPU)", ": der Bildschirm nutzt den Gerätetreiber (Turnip zeigt auf dieser GPU ein schwarzes Bild)", ": lo schermo usa il driver del dispositivo (Turnip dà schermo nero su questa GPU)");
+        p(": o driver do aparelho; MaliSX2 e PanVK estão na lista para testar", ": the device driver; MaliSX2 and PanVK are in the list to try", ": el controlador del dispositivo; MaliSX2 y PanVK están en la lista para probar", " : le pilote de l'appareil ; MaliSX2 et PanVK sont dans la liste pour essayer", ": der Gerätetreiber; MaliSX2 und PanVK stehen zum Testen in der Liste", ": il driver del dispositivo; MaliSX2 e PanVK sono nell'elenco da provare");
+        p("Adreno 6xx/7xx · Mesa sem mudanças", "Adreno 6xx/7xx · unmodified Mesa", "Adreno 6xx/7xx · Mesa sin cambios", "Adreno 6xx/7xx · Mesa sans modification", "Adreno 6xx/7xx · unverändertes Mesa", "Adreno 6xx/7xx · Mesa senza modifiche");
+        p("Adreno 6xx/7xx/8xx · Android 11+", "Adreno 6xx/7xx/8xx · Android 11+", "Adreno 6xx/7xx/8xx · Android 11+", "Adreno 6xx/7xx/8xx · Android 11+", "Adreno 6xx/7xx/8xx · Android 11+", "Adreno 6xx/7xx/8xx · Android 11+");
+        p("Adreno 710/720/722 (teste)", "Adreno 710/720/722 (test)", "Adreno 710/720/722 (prueba)", "Adreno 710/720/722 (test)", "Adreno 710/720/722 (Test)", "Adreno 710/720/722 (test)");
+        p("Ainda não há driver aberto publicado para as PowerVR de celular; fica o do aparelho", "There is no open driver published for phone PowerVR GPUs yet; the device driver stays", "Aún no hay controlador abierto publicado para las PowerVR de móvil; se queda el del dispositivo", "Aucun pilote libre n'est encore publié pour les PowerVR de téléphone ; le pilote de l'appareil reste", "Für Handy-PowerVR gibt es noch keinen offenen Treiber; der Gerätetreiber bleibt", "Non c'è ancora un driver aperto per le PowerVR dei telefoni; resta quello del dispositivo");
+        p("Apagado: ", "Deleted: ", "Borrado: ", "Supprimé : ", "Gelöscht: ", "Eliminato: ");
+        p("Apagar", "Delete", "Borrar", "Supprimer", "Löschen", "Elimina");
+        p("Atualizar", "Update", "Actualizar", "Actualiser", "Aktualisieren", "Aggiorna");
+        p("Buscando…", "Searching…", "Buscando…", "Recherche…", "Suche…", "Ricerca…");
+        p("DETECTADA", "DETECTED", "DETECTADA", "DÉTECTÉ", "ERKANNT", "RILEVATA");
+        p("Detectada: ", "Detected: ", "Detectada: ", "Détectée : ", "Erkannt: ", "Rilevata: ");
+        p("Driver para ", "Driver for ", "Controlador para ", "Pilote pour ", "Treiber für ", "Driver per ");
+        p("Importar", "Import", "Importar", "Importer", "Importieren", "Importa");
+        p("Importe na seção da sua GPU", "Import from your GPU's section", "Importa en la sección de tu GPU", "Importez dans la section de votre GPU", "Im Abschnitt deiner GPU importieren", "Importa nella sezione della tua GPU");
+        p("Instalado: ", "Installed: ", "Instalado: ", "Installé : ", "Installiert: ", "Installato: ");
+        p("Lista ainda não baixada", "List not downloaded yet", "Lista aún no descargada", "Liste pas encore téléchargée", "Liste noch nicht geladen", "Elenco non ancora scaricato");
+        p("Nenhum driver baixado em uso", "No downloaded driver in use", "Ningún driver descargado en uso", "Aucun pilote téléchargé utilisé", "Kein heruntergeladener Treiber aktiv", "Nessun driver scaricato in uso");
+        p("Nenhum driver da comunidade", "No community driver", "Ningún controlador de la comunidad", "Aucun pilote communautaire", "Kein Community-Treiber", "Nessun driver della community");
+        p("Nenhum driver publicado agora", "No driver published right now", "Ningún controlador publicado ahora", "Aucun pilote publié pour l'instant", "Derzeit kein Treiber veröffentlicht", "Nessun driver pubblicato ora");
+        p("Para ", "For ", "Para ", "Pour ", "Für ", "Per ");
+        p("Procurando os drivers…", "Looking for drivers…", "Buscando los controladores…", "Recherche des pilotes…", "Suche nach Treibern…", "Ricerca dei driver…");
+        p("Procurando…", "Searching…", "Buscando…", "Recherche…", "Suche…", "Ricerca…");
+        p("Recomendado", "Recommended", "Recomendado", "Recommandé", "Empfohlen", "Consigliato");
+        p("Snapdragon 8 Gen 2 com One UI", "Snapdragon 8 Gen 2 on One UI", "Snapdragon 8 Gen 2 con One UI", "Snapdragon 8 Gen 2 sous One UI", "Snapdragon 8 Gen 2 mit One UI", "Snapdragon 8 Gen 2 con One UI");
+        p("Toque de novo", "Tap again", "Toca otra vez", "Touchez encore", "Erneut tippen", "Tocca di nuovo");
+        p("Toque para buscar os drivers desta GPU", "Tap to fetch the drivers for this GPU", "Toca para buscar los controladores de esta GPU", "Touchez pour chercher les pilotes de ce GPU", "Tippen, um die Treiber dieser GPU zu laden", "Tocca per cercare i driver di questa GPU");
+        p("Xclipse 950/960 e mais novas", "Xclipse 950/960 and newer", "Xclipse 950/960 y más nuevas", "Xclipse 950/960 et plus récents", "Xclipse 950/960 und neuer", "Xclipse 950/960 e più recenti");
+        p("a soma de verificação não confere: download corrompido", "the checksum does not match: corrupted download", "la suma de verificación no coincide: descarga dañada", "la somme de contrôle ne correspond pas : téléchargement corrompu", "die Prüfsumme stimmt nicht: Download beschädigt", "il checksum non corrisponde: download danneggiato");
+        p("download respondeu ", "download answered ", "la descarga respondió ", "le téléchargement a répondu ", "Download antwortete ", "il download ha risposto ");
+        p("experimental", "experimental", "experimental", "expérimental", "experimentell", "sperimentale");
+        p("instalado", "installed", "instalado", "installé", "installiert", "installato");
+        p("não abriu o jogo antes", "did not start the game before", "no abrió el juego antes", "n'a pas lancé le jeu avant", "hat das Spiel vorher nicht gestartet", "non ha avviato il gioco prima");
+        p("o GitHub limitou as consultas; tente de novo em alguns minutos", "GitHub rate-limited the requests; try again in a few minutes", "GitHub limitó las consultas; inténtalo de nuevo en unos minutos", "GitHub a limité les requêtes ; réessayez dans quelques minutes", "GitHub hat die Anfragen begrenzt; in ein paar Minuten erneut versuchen", "GitHub ha limitato le richieste; riprova tra qualche minuto");
+        p("o GitHub respondeu ", "GitHub answered ", "GitHub respondió ", "GitHub a répondu ", "GitHub antwortete ", "GitHub ha risposto ");
+        p("o arquivo não tem soma de verificação publicada", "the file has no published checksum", "el archivo no tiene suma de verificación publicada", "le fichier n'a pas de somme de contrôle publiée", "die Datei hat keine veröffentlichte Prüfsumme", "il file non ha un checksum pubblicato");
     }
 
     private Tr() {}

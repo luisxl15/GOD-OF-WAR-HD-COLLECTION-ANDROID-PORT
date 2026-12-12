@@ -222,8 +222,26 @@ struct Image {
     VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
 };
 
+void destroy(Image &im);
+// Faltou memória de vídeo numa imagem: o próximo frame_begin solta as texturas paradas há mais de 3 quadros, não 128.
+bool g_oom = false;
+bool make_image_raw(Image &im, uint32_t w, uint32_t h, VkFormat fmt, VkImageUsageFlags usage, uint32_t mips);
+// Uma falha no meio (vkAllocateMemory sem memória, comum no vídeo de celular com pouca RAM e as texturas HD) deixava a
+// imagem criada sem memória ligada: im.img valia e a textura de vídeo (Texture::slot) era reenviada por cima dela a cada
+// quadro, sem ser criada de novo. Agora a imagem pela metade é desfeita e a próxima tentativa cria do zero.
 bool make_image(Image &im, uint32_t w, uint32_t h, VkFormat fmt, VkImageUsageFlags usage, uint32_t mips = 1) {
+    if (make_image_raw(im, w, h, fmt, usage, mips)) return true;
+    const std::string err = g_err;
+    destroy(im);
+    g_err = err;
+    g_oom = true;
+    static int avisos = 0;
+    if (avisos++ < 8) vt::logf("vitart: imagem %ux%u não criada (%s): texturas paradas saem da memória", w, h, err.c_str());
+    return false;
+}
+bool make_image_raw(Image &im, uint32_t w, uint32_t h, VkFormat fmt, VkImageUsageFlags usage, uint32_t mips) {
     Timer tm(g_stats.alloc_ns);
+    im = {};
     im.w = w, im.h = h, im.fmt = fmt, im.mips = mips;
     VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     ci.imageType = VK_IMAGE_TYPE_2D;
@@ -452,10 +470,19 @@ bool frame_begin() {
     if (!slot_wait(next)) return false;
     select_slot(next);
     // A GPU terminou tudo: texturas sem uso há muitos quadros saem (o vídeo gera uma por quadro).
-    if (++g_frame_no % 64 == 0)
+    // Depois de faltar memória (g_oom), saem já as paradas há mais de 3 quadros (a outra vaga em voo só usa as do quadro
+    // anterior): o começo de uma cena em vídeo, com as texturas da fase ainda na memória, ficava sem lugar para o vídeo.
+    const bool aperto = g_oom;
+    g_oom = false;
+    const uint64_t limite = aperto ? 3 : 128;
+    if (aperto) {
+        static int avisos = 0;
+        if (avisos++ < 8) vt::logf("vitart: memória de vídeo cheia: soltando texturas sem uso há mais de 3 quadros (%zu)", g_textures.size());
+    }
+    if (++g_frame_no % 64 == 0 || aperto)
         for (auto it = g_textures.begin(); it != g_textures.end();) {
             auto u = g_tex_used.find(it->first);
-            if (u == g_tex_used.end() || g_frame_no - u->second > 128) {
+            if (u == g_tex_used.end() || g_frame_no - u->second > limite) {
                 g_tex_sets_stale = true;
                 destroy(it->second);
                 g_tex_used.erase(it->first);
@@ -464,9 +491,9 @@ bool frame_begin() {
                 ++it;
             }
         }
-    if (g_frame_no % 64 == 0)
+    if (g_frame_no % 64 == 0 || aperto)
         for (auto it = g_dyn.begin(); it != g_dyn.end();) {
-            if (g_frame_no - it->second.usada > 128) {
+            if (g_frame_no - it->second.usada > limite) {
                 g_tex_sets_stale = true;
                 destroy(it->second.im);
                 it = g_dyn.erase(it);
@@ -687,6 +714,8 @@ bool copiar_snap(Snap &sn, Image &src, bool depth, uint64_t ver) {
 }
 // Mapas neutros do PBR (mapa ausente no desenho): normal reta e ORM com peso 0 (fica a cor original).
 Image g_pbr_flat, g_pbr_none;
+bool g_qcom_blob = false; // driver da Qualcomm (não o Turnip): ver so0 em draw()
+Image g_zero;             // 1x1 (0, 0, 0, 0): o que os bindings além do 0 liam no driver da Qualcomm antes da correção
 
 // Samplers por combinação de filtro e endereçamento do jogo (são poucas).
 std::map<uint32_t, VkSampler> g_samplers;
@@ -752,7 +781,17 @@ bool upload_texture(Image &im, uint32_t w, uint32_t h, const uint8_t *rgba, bool
                     VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, mips))
         return false;
     g_stats.uploads++;
-    const VkDeviceSize at = ring_put(rgba, (VkDeviceSize)w * h * 4, 16);
+    // Linha da cópia em múltiplos de 16 texels (64 bytes) e início alinhado a 64: o driver da Qualcomm (Adreno 6xx)
+    // copiava errado as linhas de largura fora disso, como a cor do vídeo Bink (360 texels = 1440 bytes). A sobra de
+    // cada linha fica no anel e não entra na imagem.
+    const uint32_t linha = (w + 15) & ~15u;
+    VkDeviceSize at;
+    if (linha == w) {
+        at = ring_put(rgba, (VkDeviceSize)w * h * 4, 64);
+    } else {
+        at = ring_put(nullptr, (VkDeviceSize)linha * h * 4, 64);
+        for (uint32_t y = 0; y < h; y++) std::memcpy(g_ring_ptr + at + (size_t)y * linha * 4, rgba + (size_t)y * w * 4, (size_t)w * 4);
+    }
     // no comando de envios (antes do quadro), sem fechar a passada; fora de um quadro gravando, no próprio g_cmd
     static const bool inline_up = getenv("VITART_VK_UPLOAD_INLINE") != nullptr;
     const bool separado = !inline_up && g_recording && g_cur == g_cmd && g_upcmds[g_fi];
@@ -772,6 +811,7 @@ bool upload_texture(Image &im, uint32_t w, uint32_t h, const uint8_t *rgba, bool
     barrier(im, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     VkBufferImageCopy c{};
     c.bufferOffset = at;
+    c.bufferRowLength = linha;
     c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     c.imageExtent = {w, h, 1};
     vkCmdCopyBufferToImage(cb, g_ring.buf, im.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
@@ -1994,6 +2034,8 @@ bool init(bool validation, bool window) {
             std::fclose(f);
         }
 #endif
+        // o Turnip se apresenta como "Turnip Adreno (TM) ..."; o driver da Qualcomm, só "Adreno (TM) ..."
+        g_qcom_blob = pp.vendorID == 0x5143 && std::strncmp(pp.deviceName, "Adreno", 6) == 0;
         vt::logf("vitart: Vulkan em %s (driver 0x%x), profundidade %s%s%s", pp.deviceName, pp.driverVersion,
                  kDepth == VK_FORMAT_D24_UNORM_S8_UINT ? "D24S8" : "D32S8", *carga ? "; " : "", carga);
     }
@@ -2159,9 +2201,9 @@ bool init(bool validation, bool window) {
     }
     // A janela nasce na primeira apresentação: as mensagens só chegam à thread que a criou, e quem
     // apresenta é a thread de vídeo, não a que inicializa.
-    const uint8_t flat[4] = {128, 128, 255, 255}, none[4] = {255, 204, 0, 0};
-    if (!frame_reserve(64) || !upload_texture(g_white, 1, 1, white) || !upload_texture(g_pbr_flat, 1, 1, flat) ||
-        !upload_texture(g_pbr_none, 1, 1, none))
+    const uint8_t flat[4] = {128, 128, 255, 255}, none[4] = {255, 204, 0, 0}, zero[4] = {0, 0, 0, 0};
+    if (!frame_reserve(1024) || !upload_texture(g_white, 1, 1, white) || !upload_texture(g_pbr_flat, 1, 1, flat) ||
+        !upload_texture(g_pbr_none, 1, 1, none) || !upload_texture(g_zero, 1, 1, zero))
         return false;
     return frame_flush(true);
 }
@@ -2612,12 +2654,12 @@ bool draw(const Draw &d) {
         const Texture &t = d.textures[i];
         if (t.target_addr || !t.rgba) continue;
         keys[i] = t.key ? t.key : fnv(t.rgba, (size_t)t.width * t.height * 4, fnv(&t.width, 8));
-        if (!g_textures.count(keys[i])) need += (VkDeviceSize)t.width * t.height * 4 + 16;
+        if (!g_textures.count(keys[i])) need += (VkDeviceSize)((t.width + 15) & ~15u) * t.height * 4 + 64;
     }
     if (d.pbr) {
         need += sizeof d.pbr_params + g_ssbo_align;
         for (const Texture &t : d.pbr_maps)
-            if (t.rgba && t.key && !g_textures.count(t.key)) need += (VkDeviceSize)t.width * t.height * 4 + 16;
+            if (t.rgba && t.key && !g_textures.count(t.key)) need += (VkDeviceSize)((t.width + 15) & ~15u) * t.height * 4 + 64;
     }
     if (!frame_reserve(need)) return false;
     Target *tgt;
@@ -2756,12 +2798,16 @@ bool draw(const Draw &d) {
             dai.descriptorSetCount = 1;
             dai.pSetLayouts = &g_dsl[3];
             VKC(vkAllocateDescriptorSets(g_dev, &dai, &pbr_set));
-            VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-            w.dstSet = pbr_set;
-            w.descriptorCount = 2;
-            w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-            w.pImageInfo = mi;
-            vkUpdateDescriptorSets(g_dev, 1, &w, 0, nullptr);
+            VkWriteDescriptorSet w[2]; // uma escrita por binding (ver o set 1, abaixo)
+            for (uint32_t b = 0; b < 2; b++) {
+                w[b] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+                w[b].dstSet = pbr_set;
+                w[b].dstBinding = b;
+                w[b].descriptorCount = 1;
+                w[b].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+                w[b].pImageInfo = &mi[b];
+            }
+            vkUpdateDescriptorSets(g_dev, 2, w, 0, nullptr);
             g_tex_sets[key] = pbr_set;
         }
     }
@@ -2785,6 +2831,22 @@ bool draw(const Draw &d) {
     g_stats.draws++;
     Timer tdesc(g_stats.desc_ns);
 
+    // Driver da Qualcomm: fora do vídeo, os bindings além do 0 continuam lendo zero, como sempre leram nele. Com eles
+    // preenchidos, o efeito de névoa do navio (que lê a profundidade no binding 1) cobria a cena de quadrados nesse
+    // driver. O vídeo (texturas com slot) recebe a cor nos bindings 1 e 2. VITART_SO_BINDING0=1 liga em qualquer
+    // driver, =0 desliga.
+    static const bool so0 = [] {
+        const char *e = getenv("VITART_SO_BINDING0");
+        const bool on = e && *e ? *e == '1' : g_qcom_blob;
+        if (on) vt::logf("vitart: texturas além da primeira só no vídeo (driver da Qualcomm; VITART_SO_BINDING0=0 desliga)");
+        return on;
+    }();
+    if (so0) {
+        bool video = d.video;
+        for (const Texture &t : d.textures) video |= t.slot != 0;
+        if (!video)
+            for (uint32_t b = 1; b < kTexBindings; b++) img_info[b] = {g_sampler, g_zero.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    }
     (void)vurange, (void)furange;
     VkDescriptorSet sets[3] = {g_ubsets[g_fi][0], VK_NULL_HANDLE, g_ubsets[g_fi][1]};
     {
@@ -2802,12 +2864,19 @@ bool draw(const Draw &d) {
             dai.descriptorSetCount = 1;
             dai.pSetLayouts = &g_dsl[1];
             VKC(vkAllocateDescriptorSets(g_dev, &dai, &sets[1]));
-            VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-            w.dstSet = sets[1];
-            w.descriptorCount = kTexBindings;
-            w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-            w.pImageInfo = img_info;
-            vkUpdateDescriptorSets(g_dev, 1, &w, 0, nullptr);
+            // Uma escrita por binding. Com uma só (descriptorCount = 16, passando de um binding para o seguinte, o que o
+            // Vulkan permite), o driver da Qualcomm (Adreno 6xx) só preenchia o binding 0 e os outros liam zero: o
+            // vídeo Bink, que tem o brilho no binding 0 e a cor nos bindings 1 e 2, saía verde.
+            VkWriteDescriptorSet w[kTexBindings];
+            for (uint32_t b = 0; b < kTexBindings; b++) {
+                w[b] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+                w[b].dstSet = sets[1];
+                w[b].dstBinding = b;
+                w[b].descriptorCount = 1;
+                w[b].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+                w[b].pImageInfo = &img_info[b];
+            }
+            vkUpdateDescriptorSets(g_dev, kTexBindings, w, 0, nullptr);
             g_tex_sets[key] = sets[1];
         }
     }
@@ -3052,7 +3121,7 @@ void shutdown() {
         destroy(kv.second.color), destroy(kv.second.depth);
     }
     destroy(g_white);
-    destroy(g_pbr_flat), destroy(g_pbr_none);
+    destroy(g_pbr_flat), destroy(g_pbr_none), destroy(g_zero);
     for (auto &kv : g_samplers)
         if (kv.second != g_sampler) vkDestroySampler(g_dev, kv.second, nullptr);
     vkDestroySampler(g_dev, g_sampler, nullptr);

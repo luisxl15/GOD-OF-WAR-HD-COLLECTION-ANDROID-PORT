@@ -52,8 +52,11 @@ done
 # 4. o shim
 "$TC/clang" $T -O2 -fPIC -w -I"$AT/include" -I"$O" -c runtime/vkshim/vkshim.c -o "$O/vkshim.o"
 "$TC/clang" $T -c "$O/vkshim_stubs.S" -o "$O/vkshim_stubs.o"
-"$TC/clang++" $T -shared -fPIC -static-libstdc++ -o build/lib/libvkshim.so "$O/vkshim.o" "$O/vkshim_stubs.o" \
-  "$O/driver.o" "$O/bcenabler.o" $NS $LD -Wl,-soname,libvkshim.so -Wl,--version-script="$O/vkshim.map" -landroid -llog -ldl
+# o contorno de namespace ANTES do shim: os construtores rodam na ordem da ligação, e o do shim (que abre o driver)
+# precisava do resolve_linker_symbols da libadrenotools já feito ("Could not load linkernsbypass" e driver do sistema).
+# O android_linker_ns.cpp também resolve na hora se for perguntado antes, com o linker64 de reserva.
+"$TC/clang++" $T -shared -fPIC -static-libstdc++ -o build/lib/libvkshim.so $NS "$O/driver.o" "$O/bcenabler.o" \
+  "$O/vkshim.o" "$O/vkshim_stubs.o" $LD -Wl,-soname,libvkshim.so -Wl,--version-script="$O/vkshim.map" -landroid -llog -ldl
 rm -f build/lib/libvulkan.so # o nome antigo
 for l in libvkshim libhook_impl libmain_hook libfile_redirect_hook libgsl_alloc_hook; do "$TC/llvm-strip" --strip-unneeded build/lib/$l.so; done
 echo "pronto: build/lib/libvkshim.so ($N funções) + ganchos"

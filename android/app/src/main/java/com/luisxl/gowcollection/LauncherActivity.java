@@ -48,6 +48,7 @@ public final class LauncherActivity extends Activity {
     protected void onCreate(Bundle b) {
         super.onCreate(b);
         Pastas.carregar(this);
+        Estilo.carregar(this);
         tela = new Tela(this);
         telaAtual = tela;
         if (Build.VERSION.SDK_INT >= 29) tela.setForceDarkAllowed(false); // o modo escuro da One UI clareava o preto
@@ -319,13 +320,16 @@ public final class LauncherActivity extends Activity {
         // tela de drivers: {texto, ação, detalhe}
         private final List<String[]> itens = new ArrayList<>();
         private final List<RectF> linhas = new ArrayList<>();
-        private int escolhido;
-        // rolagem da lista de drivers (arrasta com o dedo; o controle leva a rolagem até a linha escolhida)
-        private float rolagemD, maxRolagemD, rolagemD0, toqueYD0;
-        private boolean arrastandoD, seguirD = true;
-        private final RectF areaD = new RectF(), importarR = new RectF(), procurarR = new RectF();
+        private int escolhido, topo;
         private String statusAuto = "", ativo = "", gpuLinha = "";
         private volatile boolean autoRodando;
+        private int visD = 1, topoD0;
+        private boolean arrastandoD, listaLivre;
+        private DriverCatalog.Secao secaoAberta, secaoGpu, consultando; // a seção na tela, a da GPU e a que está sendo buscada
+        private final RectF[] selos = {new RectF(), new RectF(), new RectF(), new RectF()};
+        // o aro de foco só aparece com controle ou teclado; o vidro (Estilo.Vidro) mostra a arte desfocada por trás
+        private boolean usandoControle;
+        private Estilo.Vidro vidroReal;
 
         Tela(LauncherActivity a) {
             super(a);
@@ -339,6 +343,7 @@ public final class LauncherActivity extends Activity {
             } catch (Exception ignorada) {
                 // sem o QR: só os botões
             }
+            vidroReal = new Estilo.Vidro(dp);
         }
 
         private void quadro() {
@@ -348,6 +353,8 @@ public final class LauncherActivity extends Activity {
                 ultimoQuadro = agora;
                 t += dt;
                 if (aberturaT >= 0) avancarAbertura(dt);
+                animarSelos(dt);
+                animarBarra(dt);
                 noFundo += dt;
                 noAntes += dt;
                 if (troca < 1f) troca = Math.min(1f, troca + dt / FADE);
@@ -500,14 +507,17 @@ public final class LauncherActivity extends Activity {
             int w = getWidth(), h = getHeight();
             Paint p = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
             if (aberturaT >= 0) { abertura(c, w, h); return; }
-            c.drawColor(0xFF0B0908);
+            // o fundo (arte, véus, faixas de luz) vai para o vidro: os painéis de vidro mostram ele desfocado
+            Canvas f = vidroReal.comecar(c, w, h);
+            f.drawColor(0xFF0B0908);
             // fundo: a arte de antes saindo e a nova entrando (fade cruzado); cada uma com um zoom lento que começa nela
             float a = suave(troca);
             if (troca < 1f && fundoAntes >= 0 && heroi[fundoAntes] != null)
-                desenharHeroi(c, p, heroi[fundoAntes], fundoAntes, w, h, zoom(noAntes), (int) (255 * (1 - a)));
-            if (heroi[fundo] != null) desenharHeroi(c, p, heroi[fundo], fundo, w, h, zoom(noFundo), (int) (255 * a));
-            veus(c, p, w, h);
-            ondasVita(c, w, h, t, 0.75f); // as faixas de luz da abertura, por cima da arte
+                desenharHeroi(f, p, heroi[fundoAntes], fundoAntes, w, h, zoom(noAntes), (int) (255 * (1 - a)));
+            if (heroi[fundo] != null) desenharHeroi(f, p, heroi[fundo], fundo, w, h, zoom(noFundo), (int) (255 * a));
+            veus(f, p, w, h);
+            ondasVita(f, w, h, t, 0.75f); // as faixas de luz da abertura, por cima da arte
+            vidroReal.terminar(c);
             if (drivers) { telaDrivers(c, w, h); return; }
             if (trofeus) { telaTrofeus(c, w, h); return; }
             if (idiomas) { telaIdiomas(c, w, h); return; }
@@ -970,10 +980,27 @@ public final class LauncherActivity extends Activity {
         // ---------------------------------------------------------------- drivers (critérios do DroidDeck: Drivers/DriverCatalog)
         private void abrirDrivers() {
             drivers = true;
+            entradaD = 0f; // os selos entram um a um e a aberta sobe depois
+            pularLista = true;
+            barraSel = -1;
+            apagarAte = -1f;
+            trocaD = 1f;
+            for (int i = 0; i < 4; i++) { seloSobe[i] = 0f; seloVel[i] = 0f; seloAperto[i] = 0f; }
+            secaoAberta = null; // abre na seção da GPU detectada
+            listaLivre = !usandoControle; // pelo dedo abre no topo (Automático); pelo controle, no driver em uso
+            topo = 0;
             escolhido = itens.size(); // monta a partir do item em uso
             montarDrivers();
+            // a lista da seção da GPU: o automático só busca no modo automático; com um driver escolhido à mão ela
+            // nunca vinha e só aparecia o importado
+            if (secaoAberta != DriverCatalog.Secao.POWERVR && DriverCatalog.velha(act, secaoAberta)
+                    && !(autoRodando && secaoAberta == secaoGpu)) {
+                consultar(secaoAberta);
+                montarDrivers();
+            }
             invalidate();
         }
+
 
         private boolean painel() { return drivers || trofeus || idiomas || telaOp || apoio || instalar || aberturaT >= 0; }
 
@@ -1366,41 +1393,99 @@ public final class LauncherActivity extends Activity {
             String antes = escolhido < itens.size() ? itens.get(escolhido)[1] : null;
             itens.clear();
             GpuInfo g = GpuInfo.detectar(act);
-            gpuLinha = g.nome + (g.nome.equals(g.rotulo()) ? "" : "  ·  " + g.rotulo());
+            secaoGpu = DriverCatalog.secao(g);
+            if (secaoAberta == null) secaoAberta = secaoGpu != null ? secaoGpu : DriverCatalog.Secao.ADRENO;
+            gpuLinha = Tr.t("Detectada: ") + g.nome + (g.nome.equals(g.rotulo()) ? "" : "  ·  " + g.rotulo());
+            boolean daGpu = secaoAberta == secaoGpu;
             boolean auto = Drivers.MODO_AUTO.equals(Drivers.modo(act));
             String and = Drivers.android(act);
-            itens.add(new String[]{Tr.t("Automático"), "#auto", statusAuto.isEmpty()
-                    ? Tr.t("Escolhe o driver certo para a ") + g.nome : statusAuto});
-            itens.add(new String[]{Tr.t("Driver do aparelho"), Drivers.SISTEMA, Tr.t("O driver Vulkan que veio no celular")});
-            DriverCatalog.Consulta q = DriverCatalog.guardada(act);
-            List<DriverCatalog.Par> pares = DriverCatalog.pares(q == null ? new ArrayList<>() : q.assets);
-            String rec = DriverCatalog.recomendado(g, pares, DriverCatalog.regras(act), Drivers.ruins(act), Build.VERSION.SDK_INT, GpuInfo.blob(act));
-            java.util.Set<String> dePar = new java.util.HashSet<>();
             ativo = auto ? "#auto" : Drivers.SISTEMA.equals(and) ? Drivers.SISTEMA : "id:" + and;
-            for (DriverCatalog.Par p : pares) {
-                if (!p.completo() || !p.serve(g)) continue;
-                String inst = DriverCatalog.instalado(act, p.arquivo());
-                if (inst != null) dePar.add(inst);
-                if (!auto && inst != null && inst.equals(and)) ativo = "par:" + p.chave;
-                long mb = Math.max(1, p.arquivo().tamanho >> 20);
-                itens.add(new String[]{p.nome + "  " + p.versao(), "par:" + p.chave,
-                        (p.chave.equals(rec) ? Tr.t("Recomendado  ·  ") : DriverCatalog.ehNaoAdreno(p.chave) ? Tr.t("Experimental  ·  ") : "")
-                                + mb + " MB" + (inst != null ? Tr.t("  ·  instalado") : Tr.t("  ·  baixa ao escolher"))});
+            // o automático e o driver do aparelho valem para qualquer GPU: ficam no alto de todas as seções (antes só na
+            // da GPU detectada, e uma GPU sem seção ficava sem nenhum dos dois)
+            boolean minha = daGpu || secaoGpu == null;
+            itens.add(new String[]{Tr.t("Automático"), "#auto", statusAuto.isEmpty() || !daGpu
+                    ? Tr.t("Escolhe o driver certo para a ") + g.nome : statusAuto});
+            itens.add(new String[]{Tr.t("Driver do aparelho"), Drivers.SISTEMA, daGpu ? Tr.t("O driver Vulkan que veio no celular")
+                    : Tr.t("O driver Vulkan que veio no celular") + " (" + g.nome + ")"});
+            if (!daGpu && !statusAuto.isEmpty() && consultando != null)
+                itens.add(new String[]{Tr.t("Procurando…"), "#nada", statusAuto});
+            DriverCatalog.Consulta q = DriverCatalog.guardada(act);
+            java.util.Set<String> ruins = Drivers.ruins(act);
+            DriverCatalog.Asset rec = daGpu ? DriverCatalog.recomendado(g, q, ruins) : null;
+            java.util.Set<String> doCatalogo = new java.util.HashSet<>();
+            List<String[]> outros = new ArrayList<>();
+            int doCat = 0;
+            for (DriverCatalog.Asset a : DriverCatalog.daSecao(q, secaoAberta)) {
+                DriverCatalog.Fonte f = a.f();
+                if (f == null) continue;
+                doCat++;
+                String inst = DriverCatalog.instalado(act, a);
+                if (inst != null) doCatalogo.add(inst);
+                boolean serve = daGpu && f.serve.de(g);
+                if (!auto && inst != null && inst.equals(and)) ativo = "cat:" + a.fonte;
+                StringBuilder d = new StringBuilder();
+                if (rec != null && rec.fonte.equals(a.fonte)) d.append(Tr.t("Recomendado")).append("  ·  ");
+                d.append(serve || !daGpu ? f.nota : Tr.t("Para ") + f.nota);
+                if (f.experimental) d.append("  ·  ").append(Tr.t("experimental"));
+                if (ruins.contains(a.liberacao())) d.append("  ·  ").append(Tr.t("não abriu o jogo antes"));
+                d.append("  ·  ").append(Math.max(1, a.tamanho >> 20)).append(" MB");
+                if (inst != null) d.append("  ·  ").append(Tr.t("instalado"));
+                (serve ? itens : outros).add(new String[]{a.titulo(), (serve ? "cat:" : "x:") + a.fonte, d.toString()});
             }
-            if (g.familia.adreno())
+            itens.addAll(outros);
+            if (doCat == 0) {
+                long quando = q.quando(secaoAberta);
+                if (secaoAberta == DriverCatalog.Secao.POWERVR)
+                    itens.add(new String[]{Tr.t("Nenhum driver da comunidade"), "#nada",
+                            Tr.t("Ainda não há driver aberto publicado para as PowerVR de celular; fica o do aparelho")});
+                else if (consultando == secaoAberta)
+                    itens.add(new String[]{Tr.t("Procurando os drivers…"), "#nada", statusAuto});
+                else
+                    itens.add(new String[]{Tr.t("Lista ainda não baixada"), "#procurar", quando == 0
+                            ? Tr.t("Toque para buscar os drivers desta GPU") : Tr.t("Nenhum driver publicado agora")});
+            }
+            if (daGpu && g.familia.adreno())
                 for (String id : Drivers.EMBUTIDOS)
-                    itens.add(new String[]{Drivers.rotulo(act, id), "id:" + id, Tr.t("Turnip que vem no app, funciona sem internet")});
-            for (String id : Drivers.importados(act))
-                if (!dePar.contains(id)) itens.add(new String[]{Drivers.rotulo(act, id), "id:" + id, Tr.t("Importado")});
-            itens.add(new String[]{Tr.t("Importar driver"), "#importar", Tr.t("Arquivo .zip ou .so (Turnip, PanVK, RADV...); ou copie para a pasta drivers do jogo")});
-            itens.add(new String[]{Tr.t("Procurar atualizações"), "#procurar", q == null ? Tr.t("A lista de drivers ainda não foi baixada")
-                    : Tr.t("Última consulta: ") + android.text.format.DateFormat.format("dd/MM HH:mm", q.quando)});
-            if (!auto && !Drivers.SISTEMA.equals(and) && !Drivers.EMBUTIDOS.contains(and) && Drivers.instalado(act, and))
-                itens.add(new String[]{Tr.t("Remover o driver em uso"), "#remover", Tr.t("Apaga ") + Drivers.rotulo(act, and) + Tr.t(" e volta ao automático")});
+                    if (Drivers.temEmbutido(act, id))
+                        itens.add(new String[]{Drivers.rotulo(act, id), "id:" + id, Tr.t("Turnip que vem no app, funciona sem internet")});
+            if (minha)
+                for (String id : Drivers.importados(act))
+                    if (!doCatalogo.contains(id)) itens.add(new String[]{Drivers.rotulo(act, id), "id:" + id, Tr.t("Importado")});
+            // importar, procurar atualizações e apagar ficam na barra fixa do alto (barraDrivers), não na lista
+            podeImportar = minha;
+            podeAtualizar = secaoAberta != DriverCatalog.Secao.POWERVR;
+            podeApagar = !auto && !Drivers.SISTEMA.equals(and) && !Drivers.EMBUTIDOS.contains(and) && Drivers.instalado(act, and);
+            // o driver em uso sempre no topo da lista
+            for (int i = 1; i < itens.size(); i++)
+                if (itens.get(i)[1].equals(ativo)) { itens.add(0, itens.remove(i)); break; }
+            // trocou o driver em uso (escolhido agora, ou quando o download terminou): a lista sobe na hora até ele
+            if (ativoVisto != null && !ativoVisto.equals(ativo)) { antes = ativo; topo = 0; listaLivre = false; }
+            ativoVisto = ativo;
             escolhido = 0;
             String alvoAcao = antes != null ? antes : ativo;
             for (int i = 0; i < itens.size(); i++) if (itens.get(i)[1].equals(alvoAcao)) escolhido = i;
-            seguirD = true;
+        }
+
+        // troca a seção aberta (selos ou L1/R1); uma seção que nunca foi consultada é buscada na hora
+        private void trocarSecao(DriverCatalog.Secao s) {
+            if (s == null || s == secaoAberta) return;
+            trocaDir = secaoAberta == null || s.ordinal() > secaoAberta.ordinal() ? 1 : -1;
+            trocaD = 0f; // a lista nova entra deslizando do lado para onde se andou
+            pularLista = true;
+            seloAperto[s.ordinal()] = Math.max(seloAperto[s.ordinal()], 0.85f); // o selo afunda e volta subindo
+            secaoAberta = s;
+            escolhido = itens.size();
+            topo = 0;
+            listaLivre = false;
+            if (s != secaoGpu) statusAuto = "";
+            if (s != DriverCatalog.Secao.POWERVR && DriverCatalog.velha(act, s)) consultar(s);
+            montarDrivers();
+            invalidate();
+        }
+
+        private void andarSecao(int d) {
+            DriverCatalog.Secao[] v = DriverCatalog.Secao.values();
+            trocarSecao(v[(secaoAberta.ordinal() + d + v.length) % v.length]);
         }
 
         private void rodarAuto(boolean forcar) {
@@ -1420,43 +1505,47 @@ public final class LauncherActivity extends Activity {
             }, "drivers-auto").start();
         }
 
-        private void procurar() {
-            if (Drivers.MODO_AUTO.equals(Drivers.modo(act))) { rodarAuto(true); return; }
+        private void consultar(DriverCatalog.Secao s) {
+            if (consultando != null) return;
+            consultando = s;
             statusAuto = Tr.t("Procurando os drivers mais novos…");
             new Thread(() -> {
                 String st;
                 try {
-                    DriverCatalog.atualizar(act, GpuInfo.detectar(act).familia.adreno());
+                    DriverCatalog.atualizar(act, s);
                     st = "";
                 } catch (Exception e) {
                     st = Tr.t("Não deu para consultar: ") + e.getMessage();
                 }
                 final String f = st;
-                post(() -> { statusAuto = f; montarDrivers(); invalidate(); });
+                post(() -> { consultando = null; statusAuto = f; if (drivers) montarDrivers(); invalidate(); });
             }, "drivers-lista").start();
+        }
+
+        private void procurar() {
+            if (secaoAberta == secaoGpu && Drivers.MODO_AUTO.equals(Drivers.modo(act))) { rodarAuto(true); return; }
+            consultar(secaoAberta);
             montarDrivers();
         }
 
-        private void usarPar(String chave) {
-            DriverCatalog.Consulta q = DriverCatalog.guardada(act);
-            for (DriverCatalog.Par p : DriverCatalog.pares(q == null ? new ArrayList<>() : q.assets))
-                if (p.chave.equals(chave) && p.completo()) {
-                    new Thread(() -> {
-                        boolean ok = Drivers.instalarPar(act, p, false, st -> post(() -> { statusAuto = st; invalidate(); }));
-                        post(() -> {
-                            if (ok) Toast.makeText(act, Tr.t("Em uso no próximo jogo: ") + p.nome + " " + p.versao(), Toast.LENGTH_LONG).show();
-                            montarDrivers();
-                            invalidate();
-                        });
-                    }, "drivers-par").start();
-                    return;
-                }
+        private void usarDoCatalogo(String fonte) {
+            DriverCatalog.Asset a = DriverCatalog.guardada(act).assets.get(fonte);
+            if (a == null) return;
+            new Thread(() -> {
+                boolean ok = Drivers.instalar(act, a, false, st -> post(() -> { statusAuto = st; if (drivers) montarDrivers(); invalidate(); }));
+                post(() -> {
+                    if (ok) Toast.makeText(act, Tr.t("Em uso no próximo jogo: ") + a.titulo(), Toast.LENGTH_LONG).show();
+                    if (drivers) montarDrivers();
+                    invalidate();
+                });
+            }, "drivers-baixar").start();
         }
 
         private void acionarDriver() {
+            if (escolhido >= itens.size()) return;
             String a = itens.get(escolhido)[1];
             switch (a) {
-                case "#importar": act.escolherZip(); return;
+                case "#nada": return;
                 case "#procurar": procurar(); return;
                 case "#auto":
                     Drivers.voltarAoAutomatico(act);
@@ -1464,14 +1553,15 @@ public final class LauncherActivity extends Activity {
                     rodarAuto(false);
                     montarDrivers();
                     break;
-                case "#remover":
-                    Drivers.remover(act, Drivers.android(act));
-                    Drivers.voltarAoAutomatico(act);
-                    rodarAuto(false);
-                    montarDrivers();
-                    break;
                 default:
-                    if (a.startsWith("par:")) { usarPar(a.substring(4)); return; }
+                    if (a.startsWith("x:")) {
+                        DriverCatalog.Fonte f = DriverCatalog.fonte(a.substring(2));
+                        GpuInfo g = GpuInfo.detectar(act);
+                        Toast.makeText(act, Tr.t("Driver para ") + (f == null ? "?" : f.nota) + Tr.t(", não para ") + g.nome,
+                                Toast.LENGTH_LONG).show();
+                        return;
+                    }
+                    if (a.startsWith("cat:")) { usarDoCatalogo(a.substring(4)); return; }
                     String id = a.startsWith("id:") ? a.substring(3) : a;
                     Drivers.escolherManual(act, id);
                     Toast.makeText(act, Tr.t("Em uso no próximo jogo: ") + itens.get(escolhido)[0], Toast.LENGTH_SHORT).show();
@@ -1480,97 +1570,537 @@ public final class LauncherActivity extends Activity {
             invalidate();
         }
 
-        // lista sobre a arte escurecida: linhas de 56 dp, a escolhida clara com a barra à esquerda, a em uso com o selo
-        private void telaDrivers(Canvas c, int w, int h) {
-            Paint v = new Paint();
-            v.setColor(0xC4060505);
-            c.drawRect(0, 0, w, h, v);
-            float gx = margem(), y = 40 * dp;
-            Paint t = texto(22, true, 0xFFFFFFFF);
-            c.drawText(Tr.t("Driver de vídeo"), gx, y + t.getTextSize() * 0.8f, t);
-            Paint g = texto(14, false, TEXTO);
-            c.drawText(gpuLinha, gx, y + 22 * dp + g.getTextSize() * 1.6f, g);
-            // os dois atalhos ficam sempre à vista no alto, à direita: importar um driver e atualizar a lista
-            {
-                Paint bt = texto(14, true, 0xFFFFFFFF);
-                float bh = 40 * dp, bx = w - margem(), by = y + 4 * dp;
-                String[] rot = {Tr.t("Importar driver"), Tr.t("Atualizar lista")};
-                RectF[] alvos = {importarR, procurarR};
-                for (int k = 0; k < 2; k++) {
-                    Paint tt = k == 0 ? texto(14, true, TINTA) : bt;
-                    float bw = tt.measureText(rot[k]) + 36 * dp;
-                    alvos[k].set(bx - bw, by, bx, by + bh);
-                    Paint f = new Paint(Paint.ANTI_ALIAS_FLAG);
-                    f.setColor(k == 0 ? CREME : 0x33FFFFFF);
-                    c.drawRoundRect(alvos[k], bh / 2, bh / 2, f);
-                    c.drawText(rot[k], alvos[k].left + 18 * dp, alvos[k].centerY() + tt.getTextSize() * 0.35f, tt);
-                    bx -= bw + 12 * dp;
+        // ---------------------------------------------------------------- barra fixa dos drivers (pasta, atualizar, lixeira)
+        // Três cápsulas de vidro com ícone e texto no alto da lista, fixas (não rolam). Pelo controle: da primeira linha,
+        // para cima entra na barra; esquerda/direita andam; para baixo volta. Apagar pede um segundo toque (fica vermelho).
+        private static final int B_IMPORTAR = 0, B_ATUALIZAR = 1, B_APAGAR = 2;
+        private final RectF[] barraR = {new RectF(), new RectF(), new RectF()};
+        private final float[] barraFoco = new float[3], barraAperto = new float[3];
+        private int barraSel = -1, barraApertada = -1;
+        private float altD() { return 48 * dp; } // altura das linhas da lista de drivers // barraSel >= 0: o foco do controle está na barra
+        private boolean podeImportar, podeAtualizar, podeApagar;
+        private float apagarAte = -1f; // até quando (t) o segundo toque apaga
+
+        private void animarBarra(float dt) {
+            for (int i = 0; i < 3; i++) {
+                barraFoco[i] = Estilo.mola(barraFoco[i], drivers && barraSel == i && usandoControle ? 1f : 0f, dt, 16f);
+                barraAperto[i] = Estilo.mola(barraAperto[i], i == barraApertada ? 1f : 0f, dt, i == barraApertada ? 30f : 12f);
+            }
+        }
+
+        private boolean barraLigada(int i) { return i == B_IMPORTAR ? podeImportar : i == B_ATUALIZAR ? podeAtualizar : podeApagar; }
+
+        // os três botões no alto da lista: cápsulas de vidro com ícone e texto, lado a lado; devolve a altura usada
+        private float barraDrivers(Canvas c, float x, float y, float largura) {
+            float alt = 32 * dp, gap = 8 * dp, bw = (largura - 2 * gap) / 3;
+            boolean ocupado = autoRodando || consultando != null, armada = t < apagarAte;
+            String[] nomes = {Tr.t("Importar"), ocupado ? Tr.t("Buscando…") : Tr.t("Atualizar"),
+                    armada ? Tr.t("Toque de novo") : Tr.t("Apagar")};
+            for (int i = 0; i < 3; i++) {
+                RectF r = new RectF(x + i * (bw + gap), y, x + i * (bw + gap) + bw, y + alt);
+                barraR[i].set(r);
+                boolean liga = barraLigada(i), verm = i == B_APAGAR && armada;
+                float ap = barraAperto[i], fo = barraFoco[i];
+                float enc = 1f - 0.04f * ap; // o toque afunda e encolhe um pouco
+                RectF q = new RectF(r.centerX() - r.width() / 2 * enc, r.centerY() - alt / 2 * enc + ap * 1.5f * dp,
+                        r.centerX() + r.width() / 2 * enc, r.centerY() + alt / 2 * enc + ap * 1.5f * dp);
+                Path pq = Estilo.capsula(q);
+                vidroReal.painel(c, pq, q, 0.40f - 0.12f * Math.max(fo, ap), fo > 0.5f);
+                if (verm) {
+                    Paint vr = new Paint(Paint.ANTI_ALIAS_FLAG);
+                    vr.setColor(0x55FF3B4E);
+                    c.drawPath(pq, vr);
+                }
+                if (fo > 0.01f) aro(c, q, q.height() / 2, fo, true);
+                // ícone + texto, centralizados juntos
+                Paint tx = Estilo.texto(dp, Estilo.T_LEGENDA, verm ? 0xFFFFC2C8 : liga ? Estilo.TEXTO_1 : 0x66FFFFFF);
+                tx.setTypeface(Estilo.semi);
+                float tw = tx.measureText(nomes[i]), ic = 22 * dp, esp = 7 * dp;
+                if (ic + esp + tw > q.width() - 20 * dp) tx.setTextSize(tx.getTextSize() * (q.width() - 20 * dp - ic - esp) / tw);
+                tw = tx.measureText(nomes[i]);
+                float x0 = q.centerX() - (ic + esp + tw) / 2, cy = q.centerY();
+                Paint s = new Paint(Paint.ANTI_ALIAS_FLAG);
+                s.setStyle(Paint.Style.STROKE);
+                s.setStrokeWidth(1.6f * dp);
+                s.setStrokeCap(Paint.Cap.ROUND);
+                s.setStrokeJoin(Paint.Join.ROUND);
+                s.setColor(verm ? 0xFFFF6B78 : liga ? 0xFFFFFFFF : 0x55FFFFFF);
+                c.save();
+                c.scale(0.78f, 0.78f, x0 + ic / 2, cy); // o ícone desenhado em 24 dp, mostrado em ~19
+                iconeBarra(c, i, x0 + ic / 2, cy, s, armada, ocupado);
+                c.restore();
+                c.drawText(nomes[i], x0 + ic + esp, cy + tx.getTextSize() * 0.36f, tx);
+            }
+            return alt;
+        }
+
+        private void iconeBarra(Canvas c, int i, float cx, float cy, Paint s, boolean armada, boolean ocupado) {
+            float u = dp;
+            if (i == B_IMPORTAR) { // pastinha
+                Path p = new Path();
+                p.moveTo(cx - 10.5f * u, cy + 7.5f * u);
+                p.lineTo(cx - 10.5f * u, cy - 7f * u);
+                p.lineTo(cx - 4f * u, cy - 7f * u);
+                p.lineTo(cx - 1.5f * u, cy - 4.2f * u);
+                p.lineTo(cx + 10.5f * u, cy - 4.2f * u);
+                p.lineTo(cx + 10.5f * u, cy + 7.5f * u);
+                p.close();
+                c.drawPath(p, s);
+                c.drawLine(cx - 10.5f * u, cy - 0.8f * u, cx + 10.5f * u, cy - 0.8f * u, s);
+            } else if (i == B_ATUALIZAR) { // seta circular, gira enquanto busca
+                c.save();
+                if (ocupado) c.rotate((t * 300f) % 360f, cx, cy);
+                setaCircular(c, cx, cy, u, s);
+                c.restore();
+            } else { // lixeira; a tampa treme quando armada
+                float ab = armada ? (float) Math.sin(t * 18f) * 1.2f * u : 0f;
+                c.drawLine(cx - 10 * u, cy - 6.5f * u + ab, cx + 10 * u, cy - 6.5f * u - ab, s);
+                Path al = new Path();
+                al.moveTo(cx - 3.5f * u, cy - 6.5f * u);
+                al.lineTo(cx - 3.5f * u, cy - 9.5f * u);
+                al.lineTo(cx + 3.5f * u, cy - 9.5f * u);
+                al.lineTo(cx + 3.5f * u, cy - 6.5f * u);
+                c.drawPath(al, s);
+                Path corpo = new Path();
+                corpo.moveTo(cx - 7.5f * u, cy - 3.5f * u);
+                corpo.lineTo(cx - 6.3f * u, cy + 9.5f * u);
+                corpo.lineTo(cx + 6.3f * u, cy + 9.5f * u);
+                corpo.lineTo(cx + 7.5f * u, cy - 3.5f * u);
+                c.drawPath(corpo, s);
+                c.drawLine(cx - 2.4f * u, cy - 0.5f * u, cx - 2.1f * u, cy + 6.3f * u, s);
+                c.drawLine(cx + 2.4f * u, cy - 0.5f * u, cx + 2.1f * u, cy + 6.3f * u, s);
+            }
+        }
+
+        private void acionarBarra(int i) {
+            if (!barraLigada(i)) {
+                if (i == B_APAGAR) Toast.makeText(act, Tr.t("Nenhum driver baixado em uso"), Toast.LENGTH_SHORT).show();
+                else if (i == B_IMPORTAR) Toast.makeText(act, Tr.t("Importe na seção da sua GPU"), Toast.LENGTH_SHORT).show();
+                return;
+            }
+            switch (i) {
+                case B_IMPORTAR: act.escolherZip(); break;
+                case B_ATUALIZAR: procurar(); break;
+                default:
+                    if (t >= apagarAte) { apagarAte = t + 3f; break; } // 1º toque: arma
+                    apagarAte = -1f;
+                    String and = Drivers.android(act), nome = Drivers.rotulo(act, and);
+                    Drivers.remover(act, and);
+                    Drivers.voltarAoAutomatico(act);
+                    rodarAuto(false);
+                    Toast.makeText(act, Tr.t("Apagado: ") + nome, Toast.LENGTH_SHORT).show();
+                    montarDrivers();
+            }
+            invalidate();
+        }
+
+        // ---------------------------------------------------------------- selos das seções: placas de vidro 3D
+        // Cada selo é uma placa de vidro com espessura: a face mostra o fundo desfocado (Estilo.Vidro) tingido na cor da
+        // marca, a lateral embaixo é o vidro visto de frente (mais escuro, na cor da marca), a luz bate no alto (reflexo e
+        // borda clara) e a cor atravessa o vidro e se espalha no painel. A sombra no chão diz a altura: a seção aberta
+        // sobe com mola (sombra larga e macia), as outras ficam pousadas (sombra curta e firme). Ao tocar, a placa afunda.
+        private static final float SELO_SOBE = 7f, SELO_ESPESSURA = 6f; // dp
+        private final float[] seloSobe = new float[4], seloVel = new float[4], seloAperto = new float[4];
+        private int seloApertado = -1;
+        private float entradaD = 1f, trocaD = 1f;
+        private float topoF, selF, selV; // a rolagem e o destaque da lista, suaves
+        private boolean pularLista = true;
+        private String ativoVisto; // o driver em uso da última montagem da lista
+        private int trocaDir = 1;
+
+        // passo das molas dos selos (chamado pelo relógio): a subida tem velocidade e passa um pouco do ponto
+        private void animarSelos(float dt) {
+            DriverCatalog.Secao[] sv = DriverCatalog.Secao.values();
+            for (float resta = dt; resta > 1e-5f; resta -= 1f / 120) {
+                float h = Math.min(resta, 1f / 120);
+                for (int i = 0; i < 4; i++) {
+                    float alvo = drivers && sv[i] == secaoAberta ? 1f : 0f;
+                    seloVel[i] += ((alvo - seloSobe[i]) * 190f - seloVel[i] * 15f) * h;
+                    seloSobe[i] += seloVel[i] * h;
                 }
             }
-            float y0 = y + 76 * dp, alt = 56 * dp, largura = Math.min(w - 2 * gx, 720 * dp);
-            float baixo = h - 72 * dp;
-            areaD.set(0, y0, w, baixo);
-            maxRolagemD = Math.max(0, itens.size() * alt - (baixo - y0));
-            if (seguirD && escolhido < itens.size()) {
-                float ly = escolhido * alt;
-                if (ly < rolagemD) rolagemD = ly;
-                if (ly + alt > rolagemD + (baixo - y0)) rolagemD = ly + alt - (baixo - y0);
-                seguirD = false;
+            for (int i = 0; i < 4; i++)
+                seloAperto[i] = Estilo.mola(seloAperto[i], i == seloApertado ? 1f : 0f, dt, i == seloApertado ? 34f : 11f);
+            if (!arrastandoD) topoF = Estilo.mola(topoF, topo, dt, 14f);
+            for (float resta = dt; resta > 1e-5f; resta -= 1f / 120) { // o destaque: mola com um quase nada de balanço
+                float h = Math.min(resta, 1f / 120);
+                selV += ((escolhido - selF) * 300f - selV * 30f) * h;
+                selF += selV * h;
             }
-            rolagemD = Math.max(0, Math.min(rolagemD, maxRolagemD));
+            if (entradaD < 1f) entradaD = Math.min(1f, entradaD + dt / 0.75f);
+            if (trocaD < 1f) trocaD = Math.min(1f, trocaD + dt / 0.30f);
+        }
+
+        private static int misturar(int a, int b, float f) {
+            f = Math.max(0f, Math.min(1f, f));
+            int r = 0;
+            for (int s = 0; s <= 24; s += 8) {
+                int ca = (a >>> s) & 0xFF, cb = (b >>> s) & 0xFF;
+                r |= Math.round(ca + (cb - ca) * f) << s;
+            }
+            return r;
+        }
+
+        private static int alfaFixo(int cor, float a) {
+            return ((int) (255 * Math.max(0f, Math.min(1f, a))) << 24) | (cor & 0xFFFFFF);
+        }
+
+        private static float saidaVolta(float x) { // ease-out-back: chega, passa um pouco e volta
+            float c1 = 1.70158f, c3 = c1 + 1, u = x - 1;
+            return 1 + c3 * u * u * u + c1 * u * u;
+        }
+
+        // base: o retângulo da face pousada; i: a posição do selo (escalonamento da entrada)
+        private void selo(Canvas c, RectF base, int i, DriverCatalog.Secao s, boolean aberta, boolean daGpu) {
+            float sobe = seloSobe[i], ap = seloAperto[i];
+            float ent = Math.max(0f, Math.min(1f, (entradaD - i * 0.11f) / 0.5f));
+            if (ent <= 0f) return;
+            float e = saidaVolta(ent), luz = Math.max(0f, Math.min(1f, sobe));
+            // a face: sobe com a seção aberta, afunda ao tocar, encolhe um pouco ao afundar e entra de baixo
+            float esc = (1f - 0.045f * ap) * (0.86f + 0.14f * e);
+            float dy = -sobe * SELO_SOBE * dp + ap * 3.5f * dp + (1f - e) * 22 * dp;
+            float hw = base.width() / 2 * esc, hh = base.height() / 2 * esc;
+            RectF face = new RectF(base.centerX() - hw, base.centerY() - hh + dy, base.centerX() + hw, base.centerY() + hh + dy);
+            float raio = face.height() * 0.30f, esp = SELO_ESPESSURA * dp * esc;
+            float chao = base.bottom + SELO_ESPESSURA * dp; // onde a placa pousa
+            int camada = ent < 1f ? c.saveLayerAlpha(base.left - 30 * dp, base.top - 30 * dp, base.right + 30 * dp,
+                    chao + 40 * dp, (int) (255 * ent)) : -1;
+
+            // 1) sombras no painel: a de contato (curta, some quando a placa sobe) e a projetada (abre com a altura)
+            float altura = Math.max(0f, -dy / dp + 0.0001f); // dp acima da posição pousada
+            Paint sp = new Paint(Paint.ANTI_ALIAS_FLAG);
+            sp.setColor(alfaFixo(0, 0.55f * (1f - Math.min(1f, altura / SELO_SOBE)) * (1f - 0.5f * ap)));
+            sp.setMaskFilter(new BlurMaskFilter(3 * dp, BlurMaskFilter.Blur.NORMAL));
+            RectF contato = new RectF(face.left + 3 * dp, chao - 4 * dp, face.right - 3 * dp, chao + 2 * dp);
+            c.drawRoundRect(contato, 3 * dp, 3 * dp, sp);
+            sp.setColor(alfaFixo(0, 0.42f + 0.12f * luz));
+            sp.setMaskFilter(new BlurMaskFilter((7 + 9 * luz) * dp, BlurMaskFilter.Blur.NORMAL));
+            float abre = (2 + 6 * luz) * dp;
+            RectF proj = new RectF(face.left + 6 * dp - abre * 0.3f, face.top + (8 + 10 * luz) * dp,
+                    face.right - 6 * dp + abre * 0.3f, chao + (4 + 9 * luz) * dp);
+            c.drawPath(Estilo.squircle(proj, raio), sp);
+            // a cor que atravessa o vidro e se espalha embaixo (só a seção aberta, com a altura)
+            if (luz > 0.02f) {
+                Paint brilho = new Paint(Paint.ANTI_ALIAS_FLAG);
+                brilho.setColor(alfaFixo(s.cor2, 0.55f * luz));
+                brilho.setMaskFilter(new BlurMaskFilter(16 * dp, BlurMaskFilter.Blur.NORMAL));
+                c.drawPath(Estilo.squircle(new RectF(face.left + 8 * dp, face.bottom - 2 * dp, face.right - 8 * dp,
+                        chao + 14 * dp), raio), brilho);
+            }
+
+            // 2) o corpo: a silhueta da placa inteira (face + espessura); a parte de baixo é a lateral do vidro
+            RectF corpo = new RectF(face.left, face.top, face.right, face.bottom + esp);
+            Path pCorpo = Estilo.squircle(corpo, raio);
+            int lado = misturar(0xFF15151B, s.cor2, 0.30f + 0.55f * luz);
+            Paint lat = new Paint(Paint.ANTI_ALIAS_FLAG);
+            lat.setShader(new LinearGradient(0, face.bottom - raio, 0, corpo.bottom,
+                    new int[]{alfaFixo(lado, 0.92f), alfaFixo(misturar(lado, 0xFF000000, 0.55f), 0.96f)}, null, Shader.TileMode.CLAMP));
+            c.drawPath(pCorpo, lat);
+            // filete de luz na quina de baixo (o vidro devolve a luz pela borda)
+            Paint fil = new Paint(Paint.ANTI_ALIAS_FLAG);
+            fil.setStyle(Paint.Style.STROKE);
+            fil.setStrokeWidth(Math.max(1f, 0.9f * dp));
+            fil.setShader(new LinearGradient(0, face.bottom, 0, corpo.bottom,
+                    alfaFixo(0xFFFFFF, 0f), alfaFixo(misturar(s.cor1, 0xFFFFFFFF, 0.35f), 0.30f + 0.45f * luz), Shader.TileMode.CLAMP));
+            c.drawPath(pCorpo, fil);
+
+            // 3) a face de vidro: o fundo desfocado, o tom da marca e a luz de dentro vindo de baixo
+            Path pFace = Estilo.squircle(face, raio);
+            vidroReal.painel(c, pFace, face, 0.46f - 0.10f * luz, false);
             c.save();
-            c.clipRect(0, y0, w, baixo);
-            linhas.clear();
-            for (int i = 0; i < itens.size(); i++) {
-                float ly = y0 + i * alt - rolagemD;
-                if (ly + alt < y0 || ly > baixo) { linhas.add(new RectF()); continue; }
-                RectF r = new RectF(gx - 12 * dp, ly, gx - 12 * dp + largura, ly + alt - 4 * dp);
-                // linha cortada pela borda: só conta o toque na parte visível
-                linhas.add(new RectF(r.left, Math.max(r.top, y0), r.right, Math.min(r.bottom, baixo)));
-                boolean sel = i == escolhido;
-                if (sel) {
-                    Paint f = new Paint(Paint.ANTI_ALIAS_FLAG);
-                    f.setColor(0x1FFFFFFF);
-                    c.drawRoundRect(r, 10 * dp, 10 * dp, f);
-                    f.setColor(0xFFFFFFFF);
-                    c.drawRoundRect(new RectF(r.left, r.top + 10 * dp, r.left + 3 * dp, r.bottom - 10 * dp), 2 * dp, 2 * dp, f);
-                }
-                Paint n = texto(16, true, sel ? 0xFFFFFFFF : 0xE6FFFFFF);
-                Paint d = texto(12, false, sel ? 0xCCFFFFFF : 0x99FFFFFF);
-                String det = itens.get(i)[2];
-                float tx = r.left + 20 * dp;
-                c.drawText(itens.get(i)[0], tx, r.top + 22 * dp, n);
-                if (!det.isEmpty()) c.drawText(cortar(det, d, r.width() - 120 * dp), tx, r.top + 41 * dp, d);
-                if (itens.get(i)[1].equals(ativo)) { // em uso
-                    Paint u = texto(12, true, TINTA);
-                    String em = Tr.t("Em uso");
-                    float uw = u.measureText(em) + 20 * dp, ux = r.right - 16 * dp - uw, uy = r.centerY();
-                    Paint ch = new Paint(Paint.ANTI_ALIAS_FLAG);
-                    ch.setColor(CREME);
-                    c.drawRoundRect(new RectF(ux, uy - 11 * dp, ux + uw, uy + 11 * dp), 11 * dp, 11 * dp, ch);
-                    c.drawText(em, ux + 10 * dp, uy + u.getTextSize() * 0.35f, u);
+            c.clipPath(pFace);
+            Paint tom = new Paint(Paint.ANTI_ALIAS_FLAG);
+            tom.setShader(new LinearGradient(0, face.top, 0, face.bottom,
+                    alfaFixo(s.cor1, 0.06f + 0.10f * luz), alfaFixo(s.cor2, 0.12f + 0.20f * luz), Shader.TileMode.CLAMP));
+            c.drawRect(face, tom);
+            Paint dentro = new Paint(Paint.ANTI_ALIAS_FLAG);
+            dentro.setShader(new LinearGradient(0, face.bottom, 0, face.bottom - face.height() * 0.6f,
+                    alfaFixo(misturar(s.cor1, 0xFFFFFFFF, 0.2f), 0.08f + 0.26f * luz), 0x00FFFFFF, Shader.TileMode.CLAMP));
+            c.drawRect(face, dentro);
+            // reflexo do alto: a metade de cima clara, como vidro abaulado
+            Paint ref = new Paint(Paint.ANTI_ALIAS_FLAG);
+            RectF topo2 = new RectF(face.left + 2.5f * dp, face.top + 1.5f * dp, face.right - 2.5f * dp, face.top + face.height() * 0.50f);
+            ref.setShader(new LinearGradient(0, topo2.top, 0, topo2.bottom, alfaFixo(0xFFFFFF, 0.20f + 0.18f * luz),
+                    alfaFixo(0xFFFFFF, 0.02f), Shader.TileMode.CLAMP));
+            c.drawPath(Estilo.squircle(topo2, raio * 0.8f), ref);
+            // o brilho que passa pelo vidro da seção aberta (uma passada a cada 4 s)
+            if (luz > 0.02f) {
+                float ciclo = (t % 4f) / 2.2f;
+                if (ciclo < 1f) {
+                    float banda = face.width() * 0.32f, cx = face.left - banda + (face.width() + 2 * banda) * ciclo;
+                    Paint pass = new Paint(Paint.ANTI_ALIAS_FLAG);
+                    pass.setShader(new LinearGradient(cx - banda, face.bottom, cx + banda, face.top,
+                            new int[]{0x00FFFFFF, alfaFixo(0xFFFFFF, 0.34f * luz), 0x00FFFFFF}, new float[]{0f, 0.5f, 1f},
+                            Shader.TileMode.CLAMP));
+                    c.drawRect(face, pass);
                 }
             }
             c.restore();
-            if (maxRolagemD > 0) { // barrinha de rolagem e o aviso de que há mais linhas
+            // borda: clara em cima (onde a luz bate), sumindo para baixo; a aberta mais nítida
+            Paint borda = new Paint(Paint.ANTI_ALIAS_FLAG);
+            borda.setStyle(Paint.Style.STROKE);
+            borda.setStrokeWidth(Math.max(1f, (1f + 0.4f * luz) * dp));
+            borda.setShader(new LinearGradient(0, face.top, 0, face.bottom, alfaFixo(0xFFFFFF, 0.45f + 0.40f * luz),
+                    alfaFixo(s.cor1, 0.08f + 0.30f * luz), Shader.TileMode.CLAMP));
+            c.drawPath(pFace, borda);
+            if (usandoControle && aberta) aro(c, new RectF(face.left, face.top, face.right, corpo.bottom), raio, luz, false);
+
+            // 4) o texto, com relevo (sombra para baixo): o nome em branco e "GPU" no degradê da marca
+            float largura = face.width() - 16 * dp, alfaTxt = 0.62f + 0.38f * luz;
+            Paint t1 = new Paint(Paint.ANTI_ALIAS_FLAG);
+            t1.setTypeface(Estilo.titulo);
+            t1.setTextAlign(Paint.Align.CENTER);
+            t1.setLetterSpacing(0.06f);
+            t1.setColor(alfaFixo(0xFFFFFF, alfaTxt));
+            t1.setTextSize(face.height() * 0.29f);
+            if (t1.measureText(s.nome) > largura) t1.setTextSize(t1.getTextSize() * largura / t1.measureText(s.nome));
+            t1.setShadowLayer(1.6f * dp, 0, 1.3f * dp, alfaFixo(0, 0.75f));
+            c.drawText(s.nome, face.centerX(), face.top + face.height() * 0.45f, t1);
+            Paint t2 = new Paint(t1);
+            t2.setLetterSpacing(0.22f);
+            t2.setTextSize(face.height() * 0.30f);
+            float base2 = face.top + face.height() * 0.83f;
+            t2.setShader(new LinearGradient(0, base2 - t2.getTextSize() * 0.8f, 0, base2,
+                    misturar(s.cor1, 0xFFFFFFFF, 0.55f * luz), misturar(s.cor2, s.cor1, 0.6f * luz), Shader.TileMode.CLAMP));
+            t2.setAlpha((int) (255 * alfaTxt));
+            c.drawText("GPU", face.centerX() + t2.getTextSize() * 0.11f, base2, t2);
+
+            // 5) a GPU detectada: um ponto verde que pulsa no canto e a legenda embaixo
+            if (daGpu) {
+                float px = face.right - 13 * dp, py = face.top + 12 * dp, fase = (t % 1.6f) / 1.6f;
+                Paint onda = new Paint(Paint.ANTI_ALIAS_FLAG);
+                onda.setStyle(Paint.Style.STROKE);
+                onda.setStrokeWidth(1.4f * dp);
+                onda.setColor(alfaFixo(Estilo.VERDE, 0.8f * (1f - fase)));
+                c.drawCircle(px, py, (3 + 7 * fase) * dp, onda);
+                Paint halo = new Paint(Paint.ANTI_ALIAS_FLAG);
+                halo.setColor(alfaFixo(Estilo.VERDE, 0.6f));
+                halo.setMaskFilter(new BlurMaskFilter(4 * dp, BlurMaskFilter.Blur.NORMAL));
+                c.drawCircle(px, py, 3.5f * dp, halo);
+                Paint ponto = new Paint(Paint.ANTI_ALIAS_FLAG);
+                ponto.setColor(Estilo.VERDE);
+                c.drawCircle(px, py, 2.8f * dp, ponto);
+                Paint m = Estilo.texto(dp, Estilo.T_SOBRE, Estilo.VERDE);
+                m.setTextAlign(Paint.Align.CENTER);
+                m.setLetterSpacing(0.12f);
+                String txt = Tr.t("DETECTADA");
+                if (m.measureText(txt) > base.width()) m.setTextSize(m.getTextSize() * base.width() / m.measureText(txt));
+                c.drawText(txt, base.centerX(), chao + 12 * dp, m);
+            }
+            if (camada >= 0) c.restoreToCount(camada);
+        }
+
+        // os selos das quatro seções no alto e, embaixo, a lista da seção aberta (linhas de 58 dp, a escolhida clara,
+        // a em uso com o selo "Em uso")
+        private void telaDrivers(Canvas c, int w, int h) {
+            float y0 = folha(c, w, h, false, Tr.t("Driver de vídeo"), gpuLinha);
+            float x = folhaR.left + 16 * dp, largura = folhaR.width() - 32 * dp;
+            DriverCatalog.Secao[] secoes = DriverCatalog.Secao.values();
+            float gap = 14 * dp, bw = Math.min(136 * dp, (largura - gap * (secoes.length - 1)) / secoes.length), bh = Math.min(48 * dp, bw * 0.37f);
+            float bx = x + (largura - (bw * secoes.length + gap * (secoes.length - 1))) / 2;
+            float yf = y0 + SELO_SOBE * dp; // a face pousada; a aberta sobe até y0
+            for (int i = 0; i < secoes.length; i++) {
+                RectF base = new RectF(bx + i * (bw + gap), yf, bx + i * (bw + gap) + bw, yf + bh);
+                selos[i].set(base.left, y0, base.right, base.bottom + SELO_ESPESSURA * dp);
+                selo(c, base, i, secoes[i], secoes[i] == secaoAberta, secoes[i] == secaoGpu);
+            }
+            y0 = yf + bh + SELO_ESPESSURA * dp + 16 * dp;
+            y0 += barraDrivers(c, x, y0, largura) + 6 * dp; // importar / atualizar / apagar, fixos no alto da lista
+            float alt = altD(); // mais baixa que nas outras telas: os selos e a barra ocupam o alto
+            boolean ocupado = autoRodando || consultando != null;
+            float baixo = folhaR.bottom - (ocupado ? 30 : 6) * dp;
+            int vis = Math.max(2, (int) ((baixo - y0) / alt));
+            visD = vis;
+            if (!listaLivre) { // pelo controle a escolhida fica sempre à vista; rolada com o dedo, a lista fica onde parou
+                if (escolhido < topo) topo = escolhido;
+                if (escolhido >= topo + vis) topo = escolhido - vis + 1;
+            }
+            topo = Math.max(0, Math.min(topo, Math.max(0, itens.size() - vis)));
+            if (pularLista) { topoF = topo; selF = escolhido; selV = 0; pularLista = false; }
+            linhas.clear();
+            int nVis = Math.min(vis, itens.size());
+            float area = nVis * alt;
+            grupo(c, x, y0, largura, area);
+            if (itens.size() > vis) { // a barrinha de rolagem acompanha a rolagem suave
                 Paint b = new Paint(Paint.ANTI_ALIAS_FLAG);
-                float trilho = baixo - y0, barra = Math.max(32 * dp, trilho * trilho / (trilho + maxRolagemD));
-                float bx = gx - 12 * dp + largura + 10 * dp, by = y0 + (trilho - barra) * rolagemD / maxRolagemD;
-                b.setColor(0x26FFFFFF);
-                c.drawRoundRect(new RectF(bx, y0, bx + 4 * dp, baixo), 2 * dp, 2 * dp, b);
-                b.setColor(0xCCFFFFFF);
-                c.drawRoundRect(new RectF(bx, by, bx + 4 * dp, by + barra), 2 * dp, 2 * dp, b);
-                if (rolagemD < maxRolagemD - 1) {
-                    Paint m = texto(12, false, 0xB3FFFFFF);
-                    c.drawText(Tr.t("Arraste para ver mais"), gx, baixo + 18 * dp, m);
+                b.setColor(0x66FFFFFF);
+                float hb = Math.max(18 * dp, area * vis / itens.size());
+                float yb = y0 + (area - hb) * Math.max(0f, Math.min(1f, topoF / Math.max(1, itens.size() - vis)));
+                c.drawRoundRect(new RectF(x + largura + 4 * dp, yb, x + largura + 7 * dp, yb + hb), 2 * dp, 2 * dp, b);
+            }
+            float tr = 1f - (1f - trocaD) * (1f - trocaD) * (1f - trocaD); // ease-out cúbico
+            int camadaL = trocaD < 1f ? c.saveLayerAlpha(x - 60 * dp, y0, x + largura + 60 * dp, y0 + area,
+                    (int) (255 * tr)) : -1;
+            if (camadaL >= 0) { c.save(); c.translate((1f - tr) * trocaDir * 48 * dp, 0); }
+            c.save();
+            c.clipPath(Estilo.squircle(new RectF(x, y0, x + largura, y0 + area), 14 * dp));
+            // o destaque desliza até a linha escolhida (mola) e estica um pouco com a velocidade
+            if (escolhido < itens.size() && barraSel < 0) { // com o foco na barra do alto, a lista fica sem destaque
+                float yh = y0 + (selF - topoF) * alt, estica = Math.min(0.22f, Math.abs(selV) * 0.018f);
+                RectF q = new RectF(x + 4 * dp, yh + 3 * dp - alt * estica / 2, x + largura - 4 * dp, yh + alt - 3 * dp + alt * estica / 2);
+                Path pq = Estilo.squircle(q, 11 * dp);
+                Paint f = new Paint(Paint.ANTI_ALIAS_FLAG);
+                f.setShader(new LinearGradient(q.left, 0, q.right, 0, new int[]{alfaFixo(secaoAberta.cor1, 0.16f), 0x2EFFFFFF, 0x1FFFFFFF},
+                        new float[]{0f, 0.35f, 1f}, Shader.TileMode.CLAMP));
+                c.drawPath(pq, f);
+                Paint aroQ = new Paint(Paint.ANTI_ALIAS_FLAG);
+                aroQ.setStyle(Paint.Style.STROKE);
+                aroQ.setStrokeWidth((usandoControle ? 1.5f : 1f) * dp);
+                aroQ.setShader(new LinearGradient(0, q.top, 0, q.bottom, usandoControle ? 0xCCFFFFFF : 0x55FFFFFF,
+                        usandoControle ? 0x66FFFFFF : 0x10FFFFFF, Shader.TileMode.CLAMP));
+                c.drawPath(pq, aroQ);
+                // a barrinha da cor da seção, à esquerda, com brilho
+                float bh2 = q.height() * 0.42f;
+                RectF barra = new RectF(q.left + 6 * dp, q.centerY() - bh2 / 2, q.left + 9 * dp, q.centerY() + bh2 / 2);
+                Paint gl = new Paint(Paint.ANTI_ALIAS_FLAG);
+                gl.setColor(alfaFixo(secaoAberta.cor1, 0.7f));
+                gl.setMaskFilter(new BlurMaskFilter(6 * dp, BlurMaskFilter.Blur.NORMAL));
+                c.drawRoundRect(barra, 2 * dp, 2 * dp, gl);
+                Paint br = new Paint(Paint.ANTI_ALIAS_FLAG);
+                br.setShader(new LinearGradient(0, barra.top, 0, barra.bottom, secaoAberta.cor1, secaoAberta.cor2, Shader.TileMode.CLAMP));
+                c.drawRoundRect(barra, 2 * dp, 2 * dp, br);
+            }
+            int primeira = Math.max(0, (int) Math.floor(topoF)), ultima = Math.min(itens.size() - 1, (int) Math.ceil(topoF) + vis);
+            for (int i = 0; i < itens.size(); i++) {
+                if (i < primeira || i > ultima) { linhas.add(new RectF()); continue; }
+                RectF r = new RectF(x, y0 + (i - topoF) * alt, x + largura, y0 + (i - topoF + 1) * alt);
+                linhas.add(r.top >= y0 + area - 1 || r.bottom <= y0 + 1 ? new RectF() : r);
+                String acao = itens.get(i)[1];
+                boolean apagada = acao.startsWith("x:") || acao.equals("#nada");
+                String nome = itens.get(i)[0];
+                float perto = Math.max(0f, 1f - Math.abs(i - selF)); // a escolhida anda um pouco para a direita
+                c.save();
+                c.translate(perto * 6 * dp, 0);
+                linhaLista(c, r, false, i == itens.size() - 1, nome, itens.get(i)[2], acao.equals(ativo) ? Tr.t("Em uso") : null,
+                        Estilo.AZUL, acao.startsWith("#") && !acao.equals("#auto") && !acao.equals("#nada"));
+                c.restore();
+                if (apagada) { // fora desta GPU: a linha fica velada
+                    Paint v = new Paint();
+                    v.setColor(0x66000000);
+                    c.drawRect(r.left + 4 * dp, r.top + 3 * dp, r.right - 4 * dp, r.bottom - 3 * dp, v);
                 }
             }
-            if (autoRodando) {
-                Paint s = texto(12, false, AVISO);
-                c.drawText(Tr.t("Verificando os drivers…"), gx, h - 70 * dp, s);
+            c.restore();
+            if (camadaL >= 0) c.restoreToCount(camadaL);
+            if (ocupado) {
+                Paint s = Estilo.texto(dp, Estilo.T_LEGENDA, Estilo.LARANJA);
+                c.drawText(Tr.t("Verificando os drivers…"), folhaR.left + 28 * dp, folhaR.bottom - 12 * dp, s);
             }
             dicas(c, w, h, Tr.t("Selecionar"));
         }
+
+        // ---------------------------------------------------------------- folha de vidro das telas de ajuste
+        private final RectF folhaR = new RectF();
+
+        // A folha: à esquerda (até 640 dp) ou a tela toda; título grande e a linha de explicação embaixo. Devolve o y onde
+        // começa o conteúdo.
+        private float folha(Canvas c, int w, int h, boolean larga, String titulo, String sub) {
+            float m = 16 * dp;
+            float dir = larga ? w - m : Math.min(w - m, m + Math.max(Math.min(640 * dp, w * 0.64f), 420 * dp));
+            folhaR.set(m, m, dir, h - m);
+            Paint v = new Paint();
+            v.setColor(0x59000000); // a arte recua um pouco
+            c.drawRect(0, 0, w, h, v);
+            Estilo.sombra(c, folhaR, 26 * dp, dp, 0.45f);
+            vidroReal.painel(c, Estilo.squircle(folhaR, 26 * dp), folhaR, 0.52f, false);
+            float x = folhaR.left + 28 * dp, y = folhaR.top + 24 * dp;
+            Paint t = Estilo.texto(dp, Estilo.T_GRANDE, Estilo.TEXTO_1);
+            c.drawText(titulo, x, y + t.getTextSize() * 0.80f, t);
+            float yy = y + t.getTextSize() + 4 * dp;
+            if (sub != null && !sub.isEmpty()) {
+                Paint g = Estilo.texto(dp, Estilo.T_NOTA, Estilo.TEXTO_2);
+                c.drawText(cortar(sub, g, folhaR.width() - 56 * dp), x, yy + g.getTextSize(), g);
+                yy += g.getTextSize() + 6 * dp;
+            }
+            return yy + 14 * dp;
+        }
+
+        // o fundo do grupo de linhas (lista agrupada)
+        private void grupo(Canvas c, float x, float y, float largura, float altura) {
+            if (altura <= 0) return;
+            Paint f = new Paint(Paint.ANTI_ALIAS_FLAG);
+            f.setColor(Estilo.PREENCHIDO);
+            RectF r = new RectF(x, y, x + largura, y + altura);
+            c.drawPath(Estilo.squircle(r, 14 * dp), f);
+        }
+
+        // linha de lista agrupada: nome e detalhe à esquerda; à direita o selo (marca e texto na cor dada) e a seta
+        private void linhaLista(Canvas c, RectF r, boolean sel, boolean ultima, String nome, String det, String selo, int corSelo,
+                                boolean seta) {
+            if (sel) {
+                Paint f = new Paint(Paint.ANTI_ALIAS_FLAG);
+                f.setColor(Estilo.SELECIONADO);
+                RectF q = new RectF(r.left + 4 * dp, r.top + 3 * dp, r.right - 4 * dp, r.bottom - 3 * dp);
+                c.drawPath(Estilo.squircle(q, 11 * dp), f);
+                if (usandoControle) {
+                    Paint a = new Paint(Paint.ANTI_ALIAS_FLAG);
+                    a.setStyle(Paint.Style.STROKE);
+                    a.setStrokeWidth(1.5f * dp);
+                    a.setColor(0xB3FFFFFF);
+                    c.drawPath(Estilo.squircle(q, 11 * dp), a);
+                }
+            }
+            float tx = r.left + 18 * dp, direita = r.right - 18 * dp, cy = r.centerY();
+            if (seta) {
+                Paint s = new Paint(Paint.ANTI_ALIAS_FLAG);
+                s.setStyle(Paint.Style.STROKE);
+                s.setStrokeWidth(1.8f * dp);
+                s.setStrokeCap(Paint.Cap.ROUND);
+                s.setStrokeJoin(Paint.Join.ROUND);
+                s.setColor(Estilo.TEXTO_3);
+                Path ch = new Path();
+                ch.moveTo(direita - 5 * dp, cy - 6 * dp);
+                ch.lineTo(direita, cy);
+                ch.lineTo(direita - 5 * dp, cy + 6 * dp);
+                c.drawPath(ch, s);
+                direita -= 20 * dp;
+            }
+            if (selo != null) {
+                Paint u = Estilo.texto(dp, Estilo.T_LEGENDA, corSelo);
+                float uw = u.measureText(selo);
+                c.drawText(selo, direita - uw, cy + u.getTextSize() * 0.36f, u);
+                Paint m = new Paint(Paint.ANTI_ALIAS_FLAG); // a marca de seleção
+                m.setStyle(Paint.Style.STROKE);
+                m.setStrokeWidth(2 * dp);
+                m.setStrokeCap(Paint.Cap.ROUND);
+                m.setStrokeJoin(Paint.Join.ROUND);
+                m.setColor(corSelo);
+                float mx = direita - uw - 18 * dp;
+                Path mk = new Path();
+                mk.moveTo(mx, cy);
+                mk.lineTo(mx + 4 * dp, cy + 4 * dp);
+                mk.lineTo(mx + 11 * dp, cy - 4.5f * dp);
+                c.drawPath(mk, m);
+                direita = mx - 12 * dp;
+            }
+            Paint n = Estilo.texto(dp, Estilo.T_CABECA, Estilo.TEXTO_1);
+            Paint d = Estilo.texto(dp, Estilo.T_NOTA, Estilo.TEXTO_2);
+            boolean temDet = det != null && !det.isEmpty();
+            c.drawText(cortar(nome, n, direita - tx), tx, temDet ? cy - 2 * dp : cy + n.getTextSize() * 0.36f, n);
+            if (temDet) c.drawText(cortar(det, d, direita - tx), tx, cy + 16 * dp, d);
+            if (!ultima) {
+                Paint sp = new Paint();
+                sp.setColor(Estilo.SEPARADOR);
+                c.drawRect(tx, r.bottom - Math.max(1f, 0.5f * dp), r.right, r.bottom, sp);
+            }
+        }
+
+        // aro de foco (só com controle): branco, um pouco por fora, com brilho macio
+        private void aro(Canvas c, RectF r, float raio, float forca, boolean capsula) {
+            if (forca < 0.01f) return;
+            RectF o = new RectF(r.left - 4 * dp, r.top - 4 * dp, r.right + 4 * dp, r.bottom + 4 * dp);
+            Path forma = capsula ? Estilo.capsula(o) : Estilo.squircle(o, raio + 4 * dp);
+            Paint g = new Paint(Paint.ANTI_ALIAS_FLAG);
+            g.setColor(((int) (90 * forca) << 24) | 0xFFFFFF);
+            g.setMaskFilter(new BlurMaskFilter(10 * dp, BlurMaskFilter.Blur.OUTER));
+            c.drawPath(forma, g);
+            Paint a = new Paint(Paint.ANTI_ALIAS_FLAG);
+            a.setStyle(Paint.Style.STROKE);
+            a.setStrokeWidth(2 * dp);
+            a.setColor(((int) (255 * forca) << 24) | 0xFFFFFF);
+            c.drawPath(forma, a);
+        }
+
 
         // ---------------------------------------------------------------- abertura
         // 1) o PS Vita animado no fundo azul com "Port feito e mantido exclusivamente por Luis Santos" (0 a 10,5 s);
@@ -2432,6 +2962,7 @@ public final class LauncherActivity extends Activity {
 
         @Override
         public boolean onTouchEvent(MotionEvent e) {
+            usandoControle = false; // o aro de foco some com o dedo
             if (aberturaT >= 0) {
                 if (e.getActionMasked() == MotionEvent.ACTION_UP) pularAbertura();
                 return true;
@@ -2447,26 +2978,35 @@ public final class LauncherActivity extends Activity {
                 invalidate();
                 return true;
             }
-            if (drivers) {
+            if (drivers) { // a lista rola com o dedo (antes só andava pelo controle e as linhas de cima ficavam fora)
                 switch (e.getActionMasked()) {
                     case MotionEvent.ACTION_DOWN:
-                        toqueYD0 = e.getY();
-                        rolagemD0 = rolagemD;
+                        toqueY0 = e.getY();
+                        topoD0 = topo;
                         arrastandoD = false;
+                        seloApertado = -1;
+                        for (int i = 0; i < selos.length; i++) if (selos[i].contains(e.getX(), e.getY())) seloApertado = i;
+                        barraApertada = -1;
+                        for (int i = 0; i < 3; i++) if (barraR[i].contains(e.getX(), e.getY())) barraApertada = i;
                         return true;
                     case MotionEvent.ACTION_MOVE:
-                        if (!arrastandoD && Math.abs(e.getY() - toqueYD0) > 10 * dp && areaD.contains(e.getX(), toqueYD0)) arrastandoD = true;
+                        if (!arrastandoD && Math.abs(e.getY() - toqueY0) > 10 * dp) arrastandoD = true;
+                        if (seloApertado >= 0 && !selos[seloApertado].contains(e.getX(), e.getY())) seloApertado = -1;
                         if (arrastandoD) {
-                            rolagemD = Math.max(0, Math.min(maxRolagemD, rolagemD0 - (e.getY() - toqueYD0)));
+                            listaLivre = true;
+                            topoF = Math.max(0f, Math.min(Math.max(0, itens.size() - visD), topoD0 - (e.getY() - toqueY0) / altD()));
+                            topo = Math.round(topoF); // ao soltar, a lista assenta na linha mais perto
                             invalidate();
                         }
                         return true;
                     case MotionEvent.ACTION_UP:
+                        seloApertado = -1;
+                        barraApertada = -1;
                         if (arrastandoD) { arrastandoD = false; return true; }
-                        if (importarR.contains(e.getX(), e.getY())) { act.escolherZip(); return true; }
-                        if (procurarR.contains(e.getX(), e.getY())) { procurar(); invalidate(); return true; }
                         break;
                     default:
+                        seloApertado = -1;
+                        barraApertada = -1;
                         return true;
                 }
             }
@@ -2496,6 +3036,11 @@ public final class LauncherActivity extends Activity {
             float x = e.getX(), y = e.getY();
             if (tocarDica(x, y)) return true;
             if (drivers) {
+                DriverCatalog.Secao[] sv = DriverCatalog.Secao.values();
+                for (int i = 0; i < 3; i++)
+                    if (barraR[i].contains(x, y)) { barraSel = -1; acionarBarra(i); return true; }
+                for (int i = 0; i < sv.length; i++)
+                    if (selos[i].contains(x, y)) { trocarSecao(sv[i]); return true; }
                 for (int i = 0; i < linhas.size(); i++)
                     if (linhas.get(i).contains(x, y)) { escolhido = i; acionarDriver(); return true; }
                 return true;
@@ -2536,6 +3081,7 @@ public final class LauncherActivity extends Activity {
 
         @Override
         public boolean onKeyDown(int k, KeyEvent e) {
+            if (e.getDeviceId() != android.view.KeyCharacterMap.VIRTUAL_KEYBOARD) usandoControle = true;
             if (aberturaT >= 0) { pularAbertura(); return true; }
             if (instalar) {
                 if (k == KeyEvent.KEYCODE_BUTTON_A || k == KeyEvent.KEYCODE_ENTER || k == KeyEvent.KEYCODE_DPAD_CENTER) { iniciarInstalacao(); return true; }
@@ -2552,11 +3098,32 @@ public final class LauncherActivity extends Activity {
                     default: return super.onKeyDown(k, e);
                 }
             }
-            if (drivers) {
-                int n = itens.size();
+            if (drivers && barraSel >= 0) { // o foco na barra do alto
                 switch (k) {
-                    case KeyEvent.KEYCODE_DPAD_UP: escolhido = (escolhido + n - 1) % n; seguirD = true; invalidate(); return true;
-                    case KeyEvent.KEYCODE_DPAD_DOWN: escolhido = (escolhido + 1) % n; seguirD = true; invalidate(); return true;
+                    case KeyEvent.KEYCODE_DPAD_LEFT: barraSel = Math.max(0, barraSel - 1); invalidate(); return true;
+                    case KeyEvent.KEYCODE_DPAD_RIGHT: barraSel = Math.min(2, barraSel + 1); invalidate(); return true;
+                    case KeyEvent.KEYCODE_DPAD_UP: return true;
+                    case KeyEvent.KEYCODE_DPAD_DOWN: barraSel = -1; apagarAte = -1f; invalidate(); return true;
+                    case KeyEvent.KEYCODE_BUTTON_L1: barraSel = -1; andarSecao(-1); return true;
+                    case KeyEvent.KEYCODE_BUTTON_R1: barraSel = -1; andarSecao(1); return true;
+                    case KeyEvent.KEYCODE_BUTTON_A: case KeyEvent.KEYCODE_DPAD_CENTER: case KeyEvent.KEYCODE_ENTER:
+                        barraApertada = barraSel;
+                        postDelayed(() -> { barraApertada = -1; }, 120);
+                        acionarBarra(barraSel); return true;
+                    case KeyEvent.KEYCODE_BUTTON_B: case KeyEvent.KEYCODE_ESCAPE: barraSel = -1; apagarAte = -1f; invalidate(); return true;
+                    default: return super.onKeyDown(k, e);
+                }
+            }
+            if (drivers) {
+                int n = Math.max(1, itens.size());
+                switch (k) {
+                    case KeyEvent.KEYCODE_DPAD_UP:
+                        listaLivre = false;
+                        if (escolhido == 0) { barraSel = podeApagar ? B_APAGAR : B_IMPORTAR; invalidate(); return true; } // sobe para a barra
+                        escolhido = (escolhido + n - 1) % n; invalidate(); return true;
+                    case KeyEvent.KEYCODE_DPAD_DOWN: listaLivre = false; escolhido = (escolhido + 1) % n; invalidate(); return true;
+                    case KeyEvent.KEYCODE_DPAD_LEFT: case KeyEvent.KEYCODE_BUTTON_L1: andarSecao(-1); return true;
+                    case KeyEvent.KEYCODE_DPAD_RIGHT: case KeyEvent.KEYCODE_BUTTON_R1: andarSecao(1); return true;
                     case KeyEvent.KEYCODE_BUTTON_A: case KeyEvent.KEYCODE_DPAD_CENTER: case KeyEvent.KEYCODE_ENTER:
                         acionarDriver(); return true;
                     case KeyEvent.KEYCODE_BUTTON_B: case KeyEvent.KEYCODE_ESCAPE: return voltar();
@@ -2636,5 +3203,21 @@ public final class LauncherActivity extends Activity {
                     return super.onKeyDown(k, e);
             }
         }
+    }
+
+    // seta circular (atualizar): arco de 300° aberto em cima à direita, a ponta cheia no fim do arco, no alto,
+    // apontando no sentido horário para a abertura
+    static void setaCircular(Canvas c, float cx, float cy, float k, Paint traco) {
+        float r = 8.5f * k;
+        c.drawArc(new RectF(cx - r, cy - r, cx + r, cy + r), -30, 300, false, traco);
+        float ex = cx, ey = cy - r; // fim do arco (-90°): a tangente horária aponta para a direita
+        Path p = new Path();
+        p.moveTo(ex + 5f * k, ey);
+        p.lineTo(ex - 1f * k, ey - 4.2f * k);
+        p.lineTo(ex - 1f * k, ey + 4.2f * k);
+        p.close();
+        Paint f = new Paint(Paint.ANTI_ALIAS_FLAG);
+        f.setColor(traco.getColor());
+        c.drawPath(p, f);
     }
 }

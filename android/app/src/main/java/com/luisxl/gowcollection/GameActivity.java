@@ -185,6 +185,12 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
 
     private void telaCheia() {
         if (Build.VERSION.SDK_INT >= 30) {
+            // Sem isto, do Android 11 ao 14 a janela continua dentro das bordas do sistema (barras e recorte da câmera),
+            // mesmo com SHORT_EDGES: ficava uma faixa preta do lado da câmera. No Android 15 já é o padrão.
+            getWindow().setDecorFitsSystemWindows(false);
+            // Fundo preto: a janela é translúcida (Tema.Jogo) e, na abertura, as bordas mostravam o papel de parede. No
+            // Android 17 fica transparente, que é o caso que pediu a janela translúcida (o fundo opaco cobria o Vulkan).
+            if (Build.VERSION.SDK_INT < 37) getWindow().getDecorView().setBackgroundColor(0xFF000000);
             WindowInsetsController c = getWindow().getInsetsController();
             if (c != null) {
                 c.hide(WindowInsets.Type.systemBars());

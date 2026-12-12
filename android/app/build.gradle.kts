@@ -14,8 +14,8 @@ android {
         applicationId = "com.luisxl.gowcollection"
         minSdk = 28 // AAudio e Vulkan 1.1 de verdade
         targetSdk = 35
-        versionCode = 5
-        versionName = "0.1.4"
+        versionCode = 6
+        versionName = "0.1.5"
         ndk { abiFilters += listOf("arm64-v8a") }
     }
     sourceSets["main"].jniLibs.directories.add("src/main/jniLibs")
